@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["crates/zfs-ondisk", "crates/zfs-inspect"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/okhsunrog/zfs-rs"
+
+[workspace.dependencies]
+zfs-ondisk = { path = "crates/zfs-ondisk" }

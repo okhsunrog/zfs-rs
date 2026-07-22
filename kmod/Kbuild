@@ -1,1 +1,2 @@
 obj-m := zfs_rs.o
+zfs_rs-y := zfs_rs_main.o zfs_rs_shim.o

@@ -54,6 +54,10 @@ int zfs_rs_shim_register(void);
 void zfs_rs_shim_unregister(void);
 
 /* Allocator + panic hooks for the zfs-kcore staticlib. */
+void *zfsrs_kalloc(size_t size, size_t align);
+void zfsrs_kfree(void *ptr);
+void __noreturn zfsrs_panic(const unsigned char *msg, size_t len);
+
 void *zfsrs_kalloc(size_t size, size_t align)
 {
 	/*

@@ -71,9 +71,10 @@ Rules:
   (correct but slow), move to address_space ops + page cache later.
 - Read-only enforced: `SB_RDONLY` forced in `init_fs_context`.
 
-## Skeleton scope (first cut, this phase)
+## Skeleton scope (first cut — VERIFIED 2026-07-22 on 7.1.3-3-okhsunrog)
 
-Prove every mechanism with minimal filesystem logic:
+Mounted a loop device with `mount -t zfs_rs -o loop,ro`, empty root listed,
+clean umount/rmmod; `fill_super` logged the Rust probe return. Proven:
 - mixed C+Rust module builds out-of-tree;
 - `register_filesystem` + fs_context + `get_tree_bdev` mount path works on
   a loop device;

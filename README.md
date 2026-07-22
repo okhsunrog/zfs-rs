@@ -18,9 +18,12 @@ fletcher checksums, `zfs-inspect` CLI (a baby `zdb`).
 cargo run -p zfs-inspect -- labels /path/to/vdev-file
 ```
 
-The `kmod/` skeleton builds and loads as a Rust-for-Linux out-of-tree module
-against a CONFIG_RUST=y kernel (see `kmod/Makefile` for the RUSTC-matching
-requirement). No filesystem logic wired in yet.
+The `kmod/` mixed C+Rust module (rust_binder pattern, see
+`docs/kmod-vfs.md`) registers a `zfs_rs` filesystem type and mounts a block
+device read-only with an empty root — the VFS + FFI mechanics are proven;
+wiring the core crates behind the `zfsrs_*` boundary is next. Requires a
+CONFIG_RUST=y kernel and the matching rustup toolchain (auto-detected by
+`kmod/Makefile`).
 
 ## Non-goals (for now)
 

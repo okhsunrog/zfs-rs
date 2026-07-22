@@ -8,8 +8,12 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use zfs_dmu::{Objset, dsl};
+use zfs_ondisk::blkptr::Bp;
 use zfs_ondisk::label::{self, CksumStatus, Label};
 use zfs_ondisk::nvlist::{NvList, NvValue};
+use zfs_ondisk::uberblock::Uberblock;
+use zfs_spa::{Spa, SpaError, Vdev};
 
 #[derive(Parser)]
 #[command(name = "zfs-inspect", about = "Inspect ZFS on-disk structures")]
@@ -27,12 +31,75 @@ enum Command {
         #[arg(long)]
         all_uberblocks: bool,
     },
+    /// Import the pool read-only and list its datasets (like `zdb -d`).
+    Datasets { path: PathBuf },
 }
 
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Labels { path, all_uberblocks } => labels(&path, all_uberblocks),
+        Command::Datasets { path } => datasets(&path),
     }
+}
+
+/// A plain file (or block device) as a leaf vdev.
+struct FileVdev(File);
+
+impl Vdev for FileVdev {
+    fn read(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), SpaError> {
+        use std::os::unix::fs::FileExt;
+        self.0
+            .read_exact_at(buf, offset)
+            .map_err(|_| SpaError::Io { offset, len: buf.len() })
+    }
+}
+
+/// Best checksum-valid uberblock across all labels, plus the pool config.
+fn best_uberblock(file: &mut File) -> Result<(NvList, Uberblock)> {
+    let psize = file.seek(SeekFrom::End(0))?;
+    let mut best: Option<(NvList, Uberblock)> = None;
+    for (index, offset) in label::label_offsets(psize).into_iter().enumerate() {
+        let mut buf = vec![0u8; label::LABEL_SIZE as usize];
+        file.seek(SeekFrom::Start(offset))?;
+        if file.read_exact(&mut buf).is_err() {
+            continue;
+        }
+        let Ok(label) = label::parse_label(&buf, index, offset) else {
+            continue;
+        };
+        if let Some(slot) = label.best_uberblock()
+            && best.as_ref().is_none_or(|(_, b)| b.txg < slot.uberblock.txg)
+        {
+            best = Some((label.config.clone(), slot.uberblock.clone()));
+        }
+    }
+    best.context("no checksum-valid uberblock found in any label")
+}
+
+fn datasets(path: &PathBuf) -> Result<()> {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let (config, ub) = best_uberblock(&mut file)?;
+    let pool_name = config.get_str("name").context("pool config has no name")?;
+    println!("pool '{pool_name}' txg {} (uberblock timestamp {})", ub.txg, ub.timestamp);
+
+    let spa = Spa::new(FileVdev(file));
+    let mos = Objset::open(&spa, &ub.rootbp)
+        .map_err(|e| anyhow::anyhow!("opening MOS: {e:?}"))?;
+    println!("MOS os_type {} meta-dnode levels {}", mos.os_type, mos.meta_dnode.nlevels);
+
+    let datasets = dsl::list_datasets(&mos, pool_name)
+        .map_err(|e| anyhow::anyhow!("walking DSL tree: {e:?}"))?;
+    println!("{:<28} {:>7} {:>9} {:>12} {:>10}", "NAME", "DIR", "HEAD_TXG", "REFERENCED", "GUID");
+    for ds in &datasets {
+        match &ds.head {
+            Some(head) => println!(
+                "{:<28} {:>7} {:>9} {:>12} {:>10x}",
+                ds.name, ds.dir_obj, head.creation_txg, head.referenced_bytes, head.guid
+            ),
+            None => println!("{:<28} {:>7} {:>9} {:>12} {:>10}", ds.name, ds.dir_obj, "-", "-", "-"),
+        }
+    }
+    Ok(())
 }
 
 fn labels(path: &PathBuf, all_uberblocks: bool) -> Result<()> {
@@ -79,7 +146,7 @@ fn print_label(label: &Label, all_uberblocks: bool) {
                 ub.timestamp,
                 cksum_str(best.cksum),
             );
-            if let Some(bp) = &ub.rootbp {
+            if let Bp::Normal(bp) = &ub.rootbp {
                 let dva = bp.dvas[0].map(|d| format!("<{}:{:#x}:{:#x}>", d.vdev, d.offset, d.asize));
                 println!(
                     "    rootbp: {} lsize {:#x} psize {:#x} birth {} cksum {:?} comp {:?} fill {}",

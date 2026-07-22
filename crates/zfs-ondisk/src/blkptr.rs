@@ -141,6 +141,80 @@ impl CompressType {
     }
 }
 
+/// Any parsed block pointer: a hole (no data written), a normal pointer to
+/// on-disk data, or an embedded pointer carrying its payload inline.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Bp {
+    Hole,
+    Normal(BlockPtr),
+    Embedded(EmbeddedBp),
+}
+
+impl Bp {
+    /// Parse a 128-byte blkptr written by a little-endian system.
+    pub fn parse(bytes: &[u8]) -> Result<Bp> {
+        let bytes: &[u8; SPA_BLKPTR_SIZE] =
+            bytes.get(..SPA_BLKPTR_SIZE).ok_or(Error::Truncated)?.try_into().unwrap();
+        let prop = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
+        if bf64(prop, 39, 1) != 0 {
+            return Ok(Bp::Embedded(EmbeddedBp::parse(bytes)?));
+        }
+        match BlockPtr::parse(bytes)? {
+            Some(bp) if bp.dvas.iter().any(|d| d.is_some()) => Ok(Bp::Normal(bp)),
+            _ => Ok(Bp::Hole),
+        }
+    }
+
+    pub fn as_normal(&self) -> Option<&BlockPtr> {
+        match self {
+            Bp::Normal(bp) => Some(bp),
+            _ => None,
+        }
+    }
+}
+
+/// An embedded block pointer: up to 112 bytes of (possibly compressed)
+/// payload stored in the blkptr itself instead of on disk.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmbeddedBp {
+    /// Logical size in bytes (max `1 << 25`).
+    pub lsize: u32,
+    /// Payload length in bytes (max 112).
+    pub psize: u8,
+    pub compress: u8,
+    /// BP_EMBEDDED_TYPE_*: 0 = data.
+    pub etype: u8,
+    /// The raw payload: `psize` bytes gathered from the payload words.
+    pub payload: [u8; 112],
+}
+
+impl EmbeddedBp {
+    fn parse(bytes: &[u8; SPA_BLKPTR_SIZE]) -> Result<EmbeddedBp> {
+        let prop = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
+        // Payload lives in every word except blk_prop (word 6) and the
+        // logical-birth word (word 10).
+        let mut payload = [0u8; 112];
+        payload[0..48].copy_from_slice(&bytes[0..48]);
+        payload[48..72].copy_from_slice(&bytes[56..80]);
+        payload[72..112].copy_from_slice(&bytes[88..128]);
+        let psize = bf64(prop, 25, 7) as u8 + 1;
+        if psize as usize > 112 {
+            return Err(Error::Corrupt("embedded bp psize > payload capacity"));
+        }
+        Ok(EmbeddedBp {
+            lsize: bf64(prop, 0, 25) as u32 + 1,
+            psize,
+            compress: bf64(prop, 32, 7) as u8,
+            etype: bf64(prop, 40, 8) as u8,
+            payload,
+        })
+    }
+
+    pub fn compress_type(&self) -> Option<CompressType> {
+        CompressType::from_raw(self.compress)
+    }
+}
+
 /// A decoded, non-embedded block pointer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlockPtr {

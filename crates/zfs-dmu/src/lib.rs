@@ -1,0 +1,459 @@
+//! DMU layer: objects sets, dnodes, ZAP, and DSL dataset traversal.
+//!
+//! `no_std + alloc`; all I/O is delegated to `zfs-spa`. This is enough of
+//! the DMU to import a pool: open the MOS from the uberblock's rootbp, read
+//! objects through their indirect trees, look names up in (micro) ZAPs, and
+//! walk the DSL directory tree to enumerate datasets.
+
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use zfs_ondisk::blkptr::Bp;
+use zfs_spa::{Spa, SpaError, Vdev};
+
+pub const DNODE_SIZE: usize = 512;
+pub const DNODE_CORE_SIZE: usize = 64;
+/// `os_type` offset in `objset_phys_t`: meta dnode (512) + zil header (192).
+const OS_TYPE_OFFSET: usize = 704;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DmuError {
+    Spa(SpaError),
+    Ondisk(zfs_ondisk::Error),
+    Corrupt(&'static str),
+    Unsupported(&'static str),
+    /// Object number beyond the object set, or ZAP name not present.
+    NotFound,
+}
+
+impl From<SpaError> for DmuError {
+    fn from(e: SpaError) -> Self {
+        DmuError::Spa(e)
+    }
+}
+
+impl From<zfs_ondisk::Error> for DmuError {
+    fn from(e: zfs_ondisk::Error) -> Self {
+        DmuError::Ondisk(e)
+    }
+}
+
+pub type Result<T> = core::result::Result<T, DmuError>;
+
+/// Parsed `dnode_phys_t`.
+#[derive(Debug, Clone)]
+pub struct DnodePhys {
+    pub obj_type: u8,
+    pub indblkshift: u8,
+    pub nlevels: u8,
+    pub nblkptr: u8,
+    pub bonustype: u8,
+    pub datablkszsec: u16,
+    pub bonuslen: u16,
+    pub extra_slots: u8,
+    pub maxblkid: u64,
+    pub used: u64,
+    pub blkptrs: Vec<Bp>,
+    pub bonus: Vec<u8>,
+}
+
+impl DnodePhys {
+    pub fn parse(bytes: &[u8]) -> Result<DnodePhys> {
+        if bytes.len() < DNODE_SIZE {
+            return Err(DmuError::Corrupt("dnode buffer too short"));
+        }
+        let nblkptr = bytes[3];
+        if !(1..=3).contains(&nblkptr) {
+            return Err(DmuError::Corrupt("dnode nblkptr out of range"));
+        }
+        let bonuslen = u16::from_le_bytes(bytes[10..12].try_into().unwrap());
+        let bonus_off = DNODE_CORE_SIZE + nblkptr as usize * 128;
+        let extra_slots = bytes[12];
+        let dnode_len = DNODE_SIZE * (1 + extra_slots as usize);
+        if bonus_off + bonuslen as usize > dnode_len {
+            return Err(DmuError::Corrupt("dnode bonus overflows dnode"));
+        }
+        let mut blkptrs = Vec::with_capacity(nblkptr as usize);
+        for i in 0..nblkptr as usize {
+            blkptrs.push(Bp::parse(&bytes[DNODE_CORE_SIZE + i * 128..])?);
+        }
+        Ok(DnodePhys {
+            obj_type: bytes[0],
+            indblkshift: bytes[1],
+            nlevels: bytes[2],
+            nblkptr,
+            bonustype: bytes[4],
+            datablkszsec: u16::from_le_bytes(bytes[8..10].try_into().unwrap()),
+            bonuslen,
+            extra_slots,
+            maxblkid: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            used: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+            blkptrs,
+            bonus: bytes[bonus_off..bonus_off + bonuslen as usize].to_vec(),
+        })
+    }
+
+    pub fn is_allocated(&self) -> bool {
+        self.obj_type != 0
+    }
+
+    /// Data block size in bytes.
+    pub fn datablksz(&self) -> usize {
+        self.datablkszsec as usize * 512
+    }
+}
+
+/// An open object set (the MOS or a dataset's objset).
+pub struct Objset<'a, V: Vdev> {
+    spa: &'a Spa<V>,
+    pub meta_dnode: DnodePhys,
+    pub os_type: u64,
+}
+
+impl<'a, V: Vdev> Objset<'a, V> {
+    /// Open an object set from the bp of its `objset_phys_t` (e.g. an
+    /// uberblock rootbp or a DSL dataset's `ds_bp`).
+    pub fn open(spa: &'a Spa<V>, bp: &Bp) -> Result<Objset<'a, V>> {
+        let phys = spa.read_bp(bp)?;
+        if phys.len() < OS_TYPE_OFFSET + 8 {
+            return Err(DmuError::Corrupt("objset_phys too short"));
+        }
+        Ok(Objset {
+            spa,
+            meta_dnode: DnodePhys::parse(&phys[0..DNODE_SIZE])?,
+            os_type: u64::from_le_bytes(
+                phys[OS_TYPE_OFFSET..OS_TYPE_OFFSET + 8].try_into().unwrap(),
+            ),
+        })
+    }
+
+    /// Read logical block `blkid` of an object, descending its indirect
+    /// tree. Holes read back as zeros.
+    pub fn read_block(&self, dn: &DnodePhys, blkid: u64) -> Result<Vec<u8>> {
+        if dn.nlevels == 0 {
+            return Err(DmuError::Corrupt("dnode with zero levels"));
+        }
+        // Bits of blkid covered per indirect level: blkptrs per block.
+        let epbs = dn.indblkshift.saturating_sub(7) as u64;
+        let top_shift = epbs * (dn.nlevels as u64 - 1);
+        let top_idx = (blkid >> top_shift) as usize;
+        if top_idx >= dn.nblkptr as usize {
+            return Err(DmuError::NotFound);
+        }
+        let mut bp = dn.blkptrs[top_idx].clone();
+        for level in (1..dn.nlevels as u64).rev() {
+            if matches!(bp, Bp::Hole) {
+                return Ok(vec![0u8; dn.datablksz()]);
+            }
+            let ind = self.spa.read_bp(&bp)?;
+            let idx = ((blkid >> (epbs * (level - 1))) & ((1 << epbs) - 1)) as usize;
+            bp = Bp::parse(ind.get(idx * 128..).ok_or(DmuError::Corrupt(
+                "indirect block too short",
+            ))?)?;
+        }
+        if matches!(bp, Bp::Hole) {
+            return Ok(vec![0u8; dn.datablksz()]);
+        }
+        Ok(self.spa.read_bp(&bp)?)
+    }
+
+    /// Read object `obj`'s dnode out of this object set's dnode array.
+    pub fn read_dnode(&self, obj: u64) -> Result<DnodePhys> {
+        let per_block = (self.meta_dnode.datablksz() / DNODE_SIZE) as u64;
+        let block = self.read_block(&self.meta_dnode, obj / per_block)?;
+        let slot = (obj % per_block) as usize;
+        DnodePhys::parse(
+            block
+                .get(slot * DNODE_SIZE..)
+                .ok_or(DmuError::Corrupt("dnode slot beyond block"))?,
+        )
+    }
+}
+
+pub mod zap {
+    //! ZAP (name -> value) objects: micro ZAP (single block of fixed
+    //! 64-byte entries) and fat ZAP (hashed leaf blocks of 24-byte chunks).
+    //! Enumeration only reads u64-valued entries, which is all the MOS/DSL
+    //! traversal needs.
+
+    use super::*;
+
+    const ZBT_MICRO: u64 = (1 << 63) + 3;
+    const ZBT_HEADER: u64 = (1 << 63) + 1;
+    const ZBT_LEAF: u64 = 1 << 63;
+    const MZAP_ENT_LEN: usize = 64;
+
+    const ZAP_LEAF_MAGIC: u32 = 0x2AB1EAF;
+    const ZAP_LEAF_CHUNKSIZE: usize = 24;
+    const ZAP_LEAF_ARRAY_BYTES: usize = ZAP_LEAF_CHUNKSIZE - 3;
+    const ZAP_CHUNK_ENTRY: u8 = 252;
+    const ZAP_CHUNK_ARRAY: u8 = 251;
+    const CHAIN_END: u16 = 0xffff;
+
+    /// Enumerate all (u64-valued) entries of a ZAP object.
+    pub fn entries<V: Vdev>(
+        os: &Objset<'_, V>,
+        dn: &DnodePhys,
+    ) -> Result<Vec<(String, u64)>> {
+        let block = os.read_block(dn, 0)?;
+        if block.len() < MZAP_ENT_LEN {
+            return Err(DmuError::Corrupt("zap block too short"));
+        }
+        match u64::from_le_bytes(block[0..8].try_into().unwrap()) {
+            ZBT_MICRO => micro_entries(&block),
+            ZBT_HEADER => fat_entries(os, dn),
+            _ => Err(DmuError::Corrupt("bad zap block type")),
+        }
+    }
+
+    fn micro_entries(block: &[u8]) -> Result<Vec<(String, u64)>> {
+        let mut out = Vec::new();
+        for chunk in block[MZAP_ENT_LEN..].chunks_exact(MZAP_ENT_LEN) {
+            let value = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+            let name = &chunk[14..];
+            let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+            if len == 0 {
+                continue;
+            }
+            let name = core::str::from_utf8(&name[..len])
+                .map_err(|_| DmuError::Corrupt("non-UTF-8 zap name"))?;
+            out.push((String::from(name), value));
+        }
+        Ok(out)
+    }
+
+    /// Fat ZAP: scan every block after the header for ZBT_LEAF blocks
+    /// (pointer-table blocks have a different type and are skipped) and
+    /// collect their ENTRY chunks.
+    fn fat_entries<V: Vdev>(
+        os: &Objset<'_, V>,
+        dn: &DnodePhys,
+    ) -> Result<Vec<(String, u64)>> {
+        let mut out = Vec::new();
+        for blkid in 1..=dn.maxblkid {
+            let block = os.read_block(dn, blkid)?;
+            if block.len() < 48
+                || u64::from_le_bytes(block[0..8].try_into().unwrap()) != ZBT_LEAF
+            {
+                continue;
+            }
+            leaf_entries(&block, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn leaf_entries(block: &[u8], out: &mut Vec<(String, u64)>) -> Result<()> {
+        if u32::from_le_bytes(block[24..28].try_into().unwrap()) != ZAP_LEAF_MAGIC {
+            return Err(DmuError::Corrupt("bad zap leaf magic"));
+        }
+        let bs = block.len().trailing_zeros();
+        // Header (2 chunks worth), then the u16 hash table, then chunks.
+        let hash_entries = 1usize << (bs - 5);
+        let chunks_off = 48 + 2 * hash_entries;
+        let nchunks = (block.len() - chunks_off) / ZAP_LEAF_CHUNKSIZE;
+        let chunks = Chunks { block, chunks_off, nchunks };
+
+        for i in 0..nchunks {
+            let c = chunks.get(i)?;
+            if c[0] != ZAP_CHUNK_ENTRY {
+                continue;
+            }
+            let value_intlen = c[1];
+            let name_chunk = u16::from_le_bytes(c[4..6].try_into().unwrap());
+            let name_numints = u16::from_le_bytes(c[6..8].try_into().unwrap());
+            let value_chunk = u16::from_le_bytes(c[8..10].try_into().unwrap());
+            let value_numints = u16::from_le_bytes(c[10..12].try_into().unwrap());
+
+            let name_bytes =
+                read_array(&chunks, name_chunk, name_numints as usize)?;
+            let name_len =
+                name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
+            let name = core::str::from_utf8(&name_bytes[..name_len])
+                .map_err(|_| DmuError::Corrupt("non-UTF-8 zap name"))?;
+
+            // Only u64 values matter for MOS/DSL walks; skip the rest.
+            if value_intlen != 8 || value_numints == 0 {
+                continue;
+            }
+            let value_bytes = read_array(&chunks, value_chunk, 8)?;
+            // Fat ZAP array values are stored big-endian.
+            let value = u64::from_be_bytes(value_bytes[0..8].try_into().unwrap());
+            out.push((String::from(name), value));
+        }
+        Ok(())
+    }
+
+    /// The chunk region of one leaf block.
+    struct Chunks<'a> {
+        block: &'a [u8],
+        chunks_off: usize,
+        nchunks: usize,
+    }
+
+    impl<'a> Chunks<'a> {
+        fn get(&self, i: usize) -> Result<&'a [u8]> {
+            if i >= self.nchunks {
+                return Err(DmuError::Corrupt("zap chunk index out of range"));
+            }
+            let at = self.chunks_off + i * ZAP_LEAF_CHUNKSIZE;
+            Ok(&self.block[at..at + ZAP_LEAF_CHUNKSIZE])
+        }
+    }
+
+    /// Read `len` bytes from a chain of ARRAY chunks.
+    fn read_array(chunks: &Chunks<'_>, first: u16, len: usize) -> Result<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(len);
+        let mut next = first;
+        while bytes.len() < len {
+            if next == CHAIN_END {
+                return Err(DmuError::Corrupt("zap array chain ends early"));
+            }
+            let c = chunks.get(next as usize)?;
+            if c[0] != ZAP_CHUNK_ARRAY {
+                return Err(DmuError::Corrupt("zap array chain hits non-array"));
+            }
+            let take = ZAP_LEAF_ARRAY_BYTES.min(len - bytes.len());
+            bytes.extend_from_slice(&c[1..1 + take]);
+            next = u16::from_le_bytes(c[22..24].try_into().unwrap());
+        }
+        Ok(bytes)
+    }
+
+    /// Look one name up in a ZAP object.
+    pub fn lookup<V: Vdev>(
+        os: &Objset<'_, V>,
+        dn: &DnodePhys,
+        name: &str,
+    ) -> Result<u64> {
+        entries(os, dn)?
+            .into_iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v)
+            .ok_or(DmuError::NotFound)
+    }
+}
+
+pub mod dsl {
+    //! DSL directory/dataset structures (dnode bonus payloads) and the
+    //! dataset tree walk.
+
+    use super::*;
+
+    /// The MOS object directory is always object 1.
+    pub const OBJECT_DIRECTORY: u64 = 1;
+
+    /// Subset of `dsl_dir_phys_t` we need.
+    #[derive(Debug, Clone, Copy)]
+    pub struct DslDir {
+        pub head_dataset_obj: u64,
+        pub parent_obj: u64,
+        pub child_dir_zapobj: u64,
+        pub used_bytes: u64,
+    }
+
+    impl DslDir {
+        pub fn parse(bonus: &[u8]) -> Result<DslDir> {
+            if bonus.len() < 48 {
+                return Err(DmuError::Corrupt("dsl_dir bonus too short"));
+            }
+            let u = |o: usize| u64::from_le_bytes(bonus[o..o + 8].try_into().unwrap());
+            Ok(DslDir {
+                head_dataset_obj: u(8),
+                parent_obj: u(16),
+                child_dir_zapobj: u(32),
+                used_bytes: u(40),
+            })
+        }
+    }
+
+    /// Subset of `dsl_dataset_phys_t` we need.
+    #[derive(Debug, Clone)]
+    pub struct DslDataset {
+        pub dir_obj: u64,
+        pub prev_snap_obj: u64,
+        pub snapnames_zapobj: u64,
+        pub creation_time: u64,
+        pub creation_txg: u64,
+        pub referenced_bytes: u64,
+        pub guid: u64,
+        /// bp of the dataset's `objset_phys_t`.
+        pub bp: Bp,
+    }
+
+    impl DslDataset {
+        pub fn parse(bonus: &[u8]) -> Result<DslDataset> {
+            if bonus.len() < 256 {
+                return Err(DmuError::Corrupt("dsl_dataset bonus too short"));
+            }
+            let u = |o: usize| u64::from_le_bytes(bonus[o..o + 8].try_into().unwrap());
+            Ok(DslDataset {
+                dir_obj: u(0),
+                prev_snap_obj: u(8),
+                snapnames_zapobj: u(32),
+                creation_time: u(48),
+                creation_txg: u(56),
+                referenced_bytes: u(72),
+                guid: u(112),
+                bp: Bp::parse(&bonus[128..256])?,
+            })
+        }
+    }
+
+    /// One enumerated dataset (a DSL directory and, if present, its head
+    /// dataset).
+    #[derive(Debug, Clone)]
+    pub struct DatasetEntry {
+        /// Full name, e.g. `pool/data/sub`.
+        pub name: String,
+        pub dir_obj: u64,
+        pub head: Option<DslDataset>,
+    }
+
+    /// Walk the DSL directory tree of the MOS, depth-first, returning all
+    /// datasets under their full names. `pool_name` seeds the root name.
+    pub fn list_datasets<V: Vdev>(
+        mos: &Objset<'_, V>,
+        pool_name: &str,
+    ) -> Result<Vec<DatasetEntry>> {
+        let obj_dir = mos.read_dnode(OBJECT_DIRECTORY)?;
+        let root_dir_obj = zap::lookup(mos, &obj_dir, "root_dataset")?;
+        let mut out = Vec::new();
+        walk_dir(mos, root_dir_obj, String::from(pool_name), &mut out)?;
+        Ok(out)
+    }
+
+    fn walk_dir<V: Vdev>(
+        mos: &Objset<'_, V>,
+        dir_obj: u64,
+        name: String,
+        out: &mut Vec<DatasetEntry>,
+    ) -> Result<()> {
+        let dir_dn = mos.read_dnode(dir_obj)?;
+        let dir = DslDir::parse(&dir_dn.bonus)?;
+        let head = if dir.head_dataset_obj != 0 {
+            let head_dn = mos.read_dnode(dir.head_dataset_obj)?;
+            Some(DslDataset::parse(&head_dn.bonus)?)
+        } else {
+            None
+        };
+        out.push(DatasetEntry { name: name.clone(), dir_obj, head });
+
+        if dir.child_dir_zapobj != 0 {
+            let child_zap = mos.read_dnode(dir.child_dir_zapobj)?;
+            let mut children = zap::entries(mos, &child_zap)?;
+            children.sort();
+            for (child_name, child_obj) in children {
+                let mut full = name.clone();
+                full.push('/');
+                full.push_str(&child_name);
+                walk_dir(mos, child_obj, full, out)?;
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,7 +1,7 @@
 //! Uberblocks: the root of the pool at a given txg, stored in a ring of
 //! slots in each vdev label.
 
-use crate::blkptr::BlockPtr;
+use crate::blkptr::Bp;
 use crate::{Error, Result};
 
 pub const UBERBLOCK_MAGIC: u64 = 0x00bab10c;
@@ -20,9 +20,9 @@ pub struct Uberblock {
     pub guid_sum: u64,
     /// UTC seconds of last sync.
     pub timestamp: u64,
-    /// Points to the MOS `objset_phys_t`. `None` if embedded (never in
-    /// practice) or a hole (freshly initialized slot).
-    pub rootbp: Option<BlockPtr>,
+    /// Points to the MOS `objset_phys_t` (a hole in freshly initialized
+    /// slots).
+    pub rootbp: Bp,
     pub software_version: u64,
     /// Multihost (MMP) delay in ns; 0 with valid mmp magic = MMP off.
     pub mmp_delay: Option<u64>,
@@ -51,7 +51,7 @@ impl Uberblock {
             txg: word(2),
             guid_sum: word(3),
             timestamp: word(4),
-            rootbp: BlockPtr::parse(&bytes[40..168])?,
+            rootbp: Bp::parse(&bytes[40..168])?,
             software_version: word(21),
             mmp_delay: (mmp_magic == MMP_MAGIC).then(|| word(23)),
             checkpoint_txg: word(25),

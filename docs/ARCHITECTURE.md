@@ -53,10 +53,10 @@ so the kernel build can use kernel mutexes.
 
 ## Milestones
 
-1. **M1 — labels**: parse vdev label (XDR nvlist config + uberblock ring)
+1. **M1 — labels** ✅ (2026-07-20): parse vdev label (XDR nvlist config + uberblock ring)
    from a file vdev; `zfs-inspect labels` output cross-checked against
    `zdb -l`. Fletcher checksums with test vectors from OpenZFS.
-2. **M2 — import**: pick best uberblock, walk MOS from rootbp: blkptr read
+2. **M2 — import** ✅ (2026-07-22): pick best uberblock, walk MOS from rootbp: blkptr read
    path with sha256/fletcher verify + lz4, dnode/objset parsing, list
    datasets via DSL ZAPs (`zfs-inspect datasets` ≈ `zdb -d`).
 3. **M3 — read files**: ZPL layer — directory ZAP lookup, SA-based znodes,

@@ -1,0 +1,10 @@
+[package]
+name = "zfs-spa"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lz4_flex = { version = "0.14.0", default-features = false, features = ["alloc", "safe-decode"] }
+zfs-ondisk = { version = "0.1.0", path = "../zfs-ondisk" }

@@ -18,6 +18,10 @@ fletcher checksums, `zfs-inspect` CLI (a baby `zdb`).
 cargo run -p zfs-inspect -- labels /path/to/vdev-file
 ```
 
+The `kmod/` skeleton builds and loads as a Rust-for-Linux out-of-tree module
+against a CONFIG_RUST=y kernel (see `kmod/Makefile` for the RUSTC-matching
+requirement). No filesystem logic wired in yet.
+
 ## Non-goals (for now)
 
 Write support, ZIL, send/recv, encryption. Get read-only right and verifiable

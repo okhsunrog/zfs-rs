@@ -1,1 +1,8 @@
 target/
+kmod/*.o
+kmod/*.ko
+kmod/*.mod*
+kmod/.*.cmd
+kmod/Module.symvers
+kmod/modules.order
+kmod/.module-common.o

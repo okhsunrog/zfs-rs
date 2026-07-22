@@ -1,2 +1,8 @@
 obj-m := zfs_rs.o
-zfs_rs-y := zfs_rs_main.o zfs_rs_shim.o
+zfs_rs-y := zfs_rs_main.o zfs_rs_shim.o zfs_rs_core.o
+
+# The core crates come prebuilt as a staticlib (see Makefile `core` target);
+# fold the whole archive into one relocatable object for the module link.
+$(obj)/zfs_rs_core.o: $(src)/libzfs_kcore.a
+	$(LD) -r --whole-archive $< --no-whole-archive -o $@
+	@printf 'savedcmd_%s := %s\n' '$@' '$(LD) -r $<' > $(dir $@).$(notdir $@).cmd

@@ -6,3 +6,5 @@ kmod/.*.cmd
 kmod/Module.symvers
 kmod/modules.order
 kmod/.module-common.o
+kmod/*.a
+kmod/zfs-kernel-target.json

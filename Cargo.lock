@@ -312,6 +312,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zfs-kcore"
+version = "0.1.0"
+dependencies = [
+ "zfs-dmu",
+ "zfs-ondisk",
+ "zfs-spa",
+ "zfs-zpl",
+]
+
+[[package]]
 name = "zfs-ondisk"
 version = "0.1.0"
 dependencies = [

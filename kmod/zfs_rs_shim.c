@@ -9,13 +9,45 @@
 #include <linux/module.h>
 #include <linux/fs.h>
 #include <linux/fs_context.h>
+#include <linux/mm.h>
 #include <linux/pagemap.h>
+#include <linux/slab.h>
 #include <linux/statfs.h>
 
 #define ZFS_RS_SUPER_MAGIC 0x7a5f5253 /* "z_RS" */
 
 /* Implemented in Rust (zfs_rs_main.rs). */
 int zfsrs_core_probe(void);
+/* Implemented in the zfs-kcore staticlib. */
+int zfsrs_core_version(void);
+
+/*
+ * Allocator + panic hooks for the zfs-kcore staticlib (its Rust global
+ * allocator and panic handler call these).
+ */
+void *zfsrs_kalloc(size_t size, size_t align)
+{
+	/*
+	 * kvmalloc gives natural alignment for power-of-two kmalloc sizes
+	 * and page alignment for vmalloc; for the rare align > 8 case,
+	 * round the size up to a power of two >= align so the natural
+	 * alignment guarantee covers it.
+	 */
+	if (align > 8)
+		size = roundup_pow_of_two(max(size, align));
+	return kvmalloc(size, GFP_KERNEL);
+}
+
+void zfsrs_kfree(void *ptr)
+{
+	kvfree(ptr);
+}
+
+void __noreturn zfsrs_panic(const unsigned char *msg, size_t len)
+{
+	pr_emerg("zfs_rs: core panic: %.*s\n", (int)len, msg);
+	BUG();
+}
 
 /* Called from Rust module init/exit. */
 int zfs_rs_shim_register(void);
@@ -38,8 +70,8 @@ static int zfs_rs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_time_gran = 1;
 	sb->s_flags |= SB_RDONLY;
 
-	pr_info("zfs_rs: fill_super on %pg (core probe: %d)\n",
-		sb->s_bdev, zfsrs_core_probe());
+	pr_info("zfs_rs: fill_super on %pg (core probe: %d, kcore version: %d)\n",
+		sb->s_bdev, zfsrs_core_probe(), zfsrs_core_version());
 
 	root = new_inode(sb);
 	if (!root)

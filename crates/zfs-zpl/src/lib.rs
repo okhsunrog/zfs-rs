@@ -64,6 +64,20 @@ pub enum FileType {
 }
 
 impl FileType {
+    /// The `DT_*` value (ZFS stores exactly these in dirent type bits).
+    pub fn as_dtype(self) -> u8 {
+        match self {
+            FileType::Fifo => 1,
+            FileType::Char => 2,
+            FileType::Dir => 4,
+            FileType::Block => 6,
+            FileType::Regular => 8,
+            FileType::Symlink => 10,
+            FileType::Socket => 12,
+            FileType::Other(t) => t,
+        }
+    }
+
     fn from_dirent(v: u64) -> FileType {
         match (v >> 60) & 0xf {
             1 => FileType::Fifo,
@@ -290,6 +304,29 @@ impl<'a, V: Vdev> Zpl<'a, V> {
             ftype = entry.ftype;
         }
         Ok((obj, ftype))
+    }
+
+    /// Read part of a regular file into `buf`, returning bytes read
+    /// (0 at/past EOF). Short reads only happen at EOF.
+    pub fn read_at(&self, obj: u64, off: u64, buf: &mut [u8]) -> Result<usize> {
+        let znode = self.stat(obj)?;
+        if off >= znode.size {
+            return Ok(0);
+        }
+        let dn = self.os.read_dnode(obj)?;
+        let bs = dn.datablksz() as u64;
+        let end = (off + buf.len() as u64).min(znode.size);
+        let mut done = 0usize;
+        let mut pos = off;
+        while pos < end {
+            let block = self.os.read_block(&dn, pos / bs)?;
+            let in_block = (pos % bs) as usize;
+            let take = (block.len() - in_block).min((end - pos) as usize);
+            buf[done..done + take].copy_from_slice(&block[in_block..in_block + take]);
+            done += take;
+            pos += take as u64;
+        }
+        Ok(done)
     }
 
     /// Read a regular file's full contents.

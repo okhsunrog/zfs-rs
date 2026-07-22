@@ -64,7 +64,9 @@ so the kernel build can use kernel mutexes.
 4. **M4 — breadth**: raidz reading, gang blocks, compression matrix, holes;
    fuzzing the parsers (cargo-fuzz) against corrupted images.
 5. **M5 — FUSE mount** (optional but cheap once M3 works).
-6. **M6 — kmod**: QEMU + Rust kernel, `zfs_rs.ko` read-only mount.
+6. **M6 — kmod** ✅ (2026-07-22): QEMU + Rust kernel, `zfs_rs.ko` read-only mount
+   of a real OpenZFS pool (single file vdev; dataset= mount option, dirs,
+   stat, file reads md5-verified in-guest).
 7. **Later**: write path (txg engine, allocation), ZIL replay, send/recv,
    encryption, scrub.
 

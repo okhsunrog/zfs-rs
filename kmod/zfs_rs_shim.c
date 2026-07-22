@@ -1,30 +1,59 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * zfs_rs VFS shim: the C glue between the kernel's VFS and the Rust core
- * (see docs/kmod-vfs.md). Skeleton stage: mounts a block device read-only
- * and exposes an empty root directory via libfs; the zfsrs_* surface to
- * the Rust core comes next.
+ * (see docs/kmod-vfs.md). Read-only. The Rust side (zfs-kcore staticlib)
+ * does all filesystem logic; this file maps VFS operations onto the
+ * zfsrs_* surface and provides the block-device read + allocator hooks.
  */
 
-#include <linux/module.h>
+#include <linux/blkdev.h>
 #include <linux/fs.h>
 #include <linux/fs_context.h>
+#include <linux/fs_parser.h>
 #include <linux/mm.h>
+#include <linux/module.h>
 #include <linux/pagemap.h>
 #include <linux/slab.h>
 #include <linux/statfs.h>
+#include <linux/uio.h>
 
 #define ZFS_RS_SUPER_MAGIC 0x7a5f5253 /* "z_RS" */
 
 /* Implemented in Rust (zfs_rs_main.rs). */
 int zfsrs_core_probe(void);
-/* Implemented in the zfs-kcore staticlib. */
-int zfsrs_core_version(void);
 
-/*
- * Allocator + panic hooks for the zfs-kcore staticlib (its Rust global
- * allocator and panic handler call these).
- */
+/* Implemented in the zfs-kcore staticlib. */
+struct zfsrs_fs;
+struct zfsrs_attr {
+	u64 mode;
+	u64 size;
+	u64 uid;
+	u64 gid;
+	u64 nlink;
+	u64 mtime_sec;
+	u64 mtime_nsec;
+};
+int zfsrs_core_version(void);
+struct zfsrs_fs *zfsrs_mount(void *dev,
+			     int (*read_fn)(void *dev, u64 off, u8 *buf,
+					    unsigned long len),
+			     u64 size, const char *dataset, int *errp);
+void zfsrs_umount(struct zfsrs_fs *fs);
+u64 zfsrs_root_obj(const struct zfsrs_fs *fs);
+int zfsrs_stat(const struct zfsrs_fs *fs, u64 obj, struct zfsrs_attr *out);
+int zfsrs_lookup(const struct zfsrs_fs *fs, u64 dir, const char *name,
+		 u64 *out_obj);
+int zfsrs_readdir(const struct zfsrs_fs *fs, u64 dir, void *ctx,
+		  int (*emit)(void *ctx, const u8 *name, int len, u64 obj,
+			      u8 dtype));
+s64 zfsrs_read(const struct zfsrs_fs *fs, u64 obj, u64 off, u8 *buf,
+	       unsigned long len);
+
+/* Called from Rust module init/exit. */
+int zfs_rs_shim_register(void);
+void zfs_rs_shim_unregister(void);
+
+/* Allocator + panic hooks for the zfs-kcore staticlib. */
 void *zfsrs_kalloc(size_t size, size_t align)
 {
 	/*
@@ -49,18 +78,213 @@ void __noreturn zfsrs_panic(const unsigned char *msg, size_t len)
 	BUG();
 }
 
-/* Called from Rust module init/exit. */
-int zfs_rs_shim_register(void);
-void zfs_rs_shim_unregister(void);
+/* ---------------- device backend ---------------- */
+
+static struct zfsrs_fs *sb_fs(const struct super_block *sb)
+{
+	return sb->s_fs_info;
+}
+
+static int zfs_rs_dev_read(void *dev, u64 off, u8 *buf, unsigned long len)
+{
+	struct super_block *sb = dev;
+	loff_t pos = off;
+	ssize_t ret;
+
+	ret = kernel_read(sb->s_bdev_file, buf, len, &pos);
+	return ret == len ? 0 : -EIO;
+}
+
+/* ---------------- inodes ---------------- */
+
+static const struct inode_operations zfs_rs_dir_iops;
+static const struct file_operations zfs_rs_dir_fops;
+static const struct file_operations zfs_rs_file_fops;
+
+static struct inode *zfs_rs_iget(struct super_block *sb, u64 obj)
+{
+	struct zfsrs_attr attr;
+	struct inode *inode;
+	int ret;
+
+	inode = iget_locked(sb, obj);
+	if (!inode)
+		return ERR_PTR(-ENOMEM);
+	if (!(inode_state_read_once(inode) & I_NEW))
+		return inode;
+
+	ret = zfsrs_stat(sb_fs(sb), obj, &attr);
+	if (ret) {
+		iget_failed(inode);
+		return ERR_PTR(ret);
+	}
+
+	inode->i_mode = attr.mode;
+	i_uid_write(inode, attr.uid);
+	i_gid_write(inode, attr.gid);
+	set_nlink(inode, attr.nlink ?: 1);
+	inode->i_size = attr.size;
+	inode_set_mtime(inode, attr.mtime_sec, attr.mtime_nsec);
+	inode_set_ctime(inode, attr.mtime_sec, attr.mtime_nsec);
+	inode_set_atime(inode, attr.mtime_sec, attr.mtime_nsec);
+
+	switch (inode->i_mode & S_IFMT) {
+	case S_IFDIR:
+		inode->i_op = &zfs_rs_dir_iops;
+		inode->i_fop = &zfs_rs_dir_fops;
+		break;
+	case S_IFREG:
+		inode->i_fop = &zfs_rs_file_fops;
+		break;
+	default:
+		/* symlinks/devices come later; show them as empty nodes */
+		break;
+	}
+
+	unlock_new_inode(inode);
+	return inode;
+}
+
+/* ---------------- directories ---------------- */
+
+static struct dentry *zfs_rs_lookup(struct inode *dir, struct dentry *dentry,
+				    unsigned int flags)
+{
+	struct inode *inode = NULL;
+	u64 obj;
+	int ret;
+
+	if (dentry->d_name.len >= 256)
+		return ERR_PTR(-ENAMETOOLONG);
+
+	ret = zfsrs_lookup(sb_fs(dir->i_sb), dir->i_ino, dentry->d_name.name,
+			   &obj);
+	if (ret == 0)
+		inode = zfs_rs_iget(dir->i_sb, obj);
+	else if (ret != -ENOENT)
+		return ERR_PTR(ret);
+
+	return d_splice_alias(inode, dentry);
+}
+
+static const struct inode_operations zfs_rs_dir_iops = {
+	.lookup		= zfs_rs_lookup,
+};
+
+struct zfs_rs_readdir_ctx {
+	struct dir_context *dctx;
+	loff_t skip;
+};
+
+static int zfs_rs_readdir_emit(void *raw, const u8 *name, int len, u64 obj,
+			       u8 dtype)
+{
+	struct zfs_rs_readdir_ctx *ctx = raw;
+
+	if (ctx->skip > 0) {
+		ctx->skip--;
+		return 0;
+	}
+	if (!dir_emit(ctx->dctx, name, len, obj, dtype))
+		return 1;
+	ctx->dctx->pos++;
+	return 0;
+}
+
+static int zfs_rs_iterate(struct file *file, struct dir_context *dctx)
+{
+	struct inode *dir = file_inode(file);
+	struct zfs_rs_readdir_ctx ctx;
+
+	if (!dir_emit_dots(file, dctx))
+		return 0;
+
+	ctx.dctx = dctx;
+	ctx.skip = dctx->pos - 2;
+	return zfsrs_readdir(sb_fs(dir->i_sb), dir->i_ino, &ctx,
+			     zfs_rs_readdir_emit);
+}
+
+static const struct file_operations zfs_rs_dir_fops = {
+	.llseek		= generic_file_llseek,
+	.read		= generic_read_dir,
+	.iterate_shared	= zfs_rs_iterate,
+};
+
+/* ---------------- regular files ---------------- */
+
+#define ZFS_RS_READ_CHUNK (128 * 1024)
+
+static ssize_t zfs_rs_read_iter(struct kiocb *iocb, struct iov_iter *to)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	size_t chunk = min_t(size_t, iov_iter_count(to), ZFS_RS_READ_CHUNK);
+	ssize_t done = 0;
+	void *buf;
+
+	if (!chunk)
+		return 0;
+	buf = kvmalloc(chunk, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	while (iov_iter_count(to)) {
+		size_t want = min_t(size_t, iov_iter_count(to), chunk);
+		size_t copied;
+		s64 got;
+
+		got = zfsrs_read(sb_fs(inode->i_sb), inode->i_ino,
+				 iocb->ki_pos, buf, want);
+		if (got < 0) {
+			done = done ?: got;
+			break;
+		}
+		if (got == 0)
+			break;
+		copied = copy_to_iter(buf, got, to);
+		done += copied;
+		iocb->ki_pos += copied;
+		if (copied < got) {
+			done = done ?: -EFAULT;
+			break;
+		}
+	}
+	kvfree(buf);
+	return done;
+}
+
+static const struct file_operations zfs_rs_file_fops = {
+	.llseek		= generic_file_llseek,
+	.read_iter	= zfs_rs_read_iter,
+};
+
+/* ---------------- superblock ---------------- */
+
+static void zfs_rs_put_super(struct super_block *sb)
+{
+	if (sb->s_fs_info) {
+		zfsrs_umount(sb->s_fs_info);
+		sb->s_fs_info = NULL;
+	}
+}
 
 static const struct super_operations zfs_rs_super_ops = {
 	.statfs		= simple_statfs,
 	.drop_inode	= inode_just_drop,
+	.put_super	= zfs_rs_put_super,
+};
+
+struct zfs_rs_fc_private {
+	char *dataset;
 };
 
 static int zfs_rs_fill_super(struct super_block *sb, struct fs_context *fc)
 {
+	struct zfs_rs_fc_private *priv = fc->fs_private;
+	const char *dataset = priv && priv->dataset ? priv->dataset : "";
+	struct zfsrs_fs *fs;
 	struct inode *root;
+	int err = 0;
 
 	sb->s_magic = ZFS_RS_SUPER_MAGIC;
 	sb->s_op = &zfs_rs_super_ops;
@@ -70,22 +294,51 @@ static int zfs_rs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_time_gran = 1;
 	sb->s_flags |= SB_RDONLY;
 
-	pr_info("zfs_rs: fill_super on %pg (core probe: %d, kcore version: %d)\n",
-		sb->s_bdev, zfsrs_core_probe(), zfsrs_core_version());
+	fs = zfsrs_mount(sb, zfs_rs_dev_read, bdev_nr_bytes(sb->s_bdev),
+			 dataset, &err);
+	if (!fs) {
+		pr_err("zfs_rs: mount of dataset '%s' failed: %d\n", dataset,
+		       err);
+		return err;
+	}
+	sb->s_fs_info = fs;
+	pr_info("zfs_rs: mounted %pg dataset '%s' (root obj %llu)\n",
+		sb->s_bdev, dataset, zfsrs_root_obj(fs));
 
-	root = new_inode(sb);
-	if (!root)
-		return -ENOMEM;
-	root->i_ino = 1;
-	root->i_mode = S_IFDIR | 0555;
-	root->i_op = &simple_dir_inode_operations;
-	root->i_fop = &simple_dir_operations;
-	simple_inode_init_ts(root);
-	set_nlink(root, 2);
-
+	root = zfs_rs_iget(sb, zfsrs_root_obj(fs));
+	if (IS_ERR(root))
+		return PTR_ERR(root);
 	sb->s_root = d_make_root(root);
 	if (!sb->s_root)
 		return -ENOMEM;
+	return 0;
+}
+
+/* ---------------- mount context ---------------- */
+
+enum { Opt_dataset };
+
+static const struct fs_parameter_spec zfs_rs_param_specs[] = {
+	fsparam_string("dataset", Opt_dataset),
+	{}
+};
+
+static int zfs_rs_parse_param(struct fs_context *fc,
+			      struct fs_parameter *param)
+{
+	struct zfs_rs_fc_private *priv = fc->fs_private;
+	struct fs_parse_result result;
+	int opt;
+
+	opt = fs_parse(fc, zfs_rs_param_specs, param, &result);
+	if (opt < 0)
+		return opt;
+
+	if (opt == Opt_dataset) {
+		kfree(priv->dataset);
+		priv->dataset = param->string;
+		param->string = NULL;
+	}
 	return 0;
 }
 
@@ -94,12 +347,30 @@ static int zfs_rs_get_tree(struct fs_context *fc)
 	return get_tree_bdev(fc, zfs_rs_fill_super);
 }
 
+static void zfs_rs_free_fc(struct fs_context *fc)
+{
+	struct zfs_rs_fc_private *priv = fc->fs_private;
+
+	if (priv) {
+		kfree(priv->dataset);
+		kfree(priv);
+	}
+}
+
 static const struct fs_context_operations zfs_rs_context_ops = {
+	.parse_param	= zfs_rs_parse_param,
 	.get_tree	= zfs_rs_get_tree,
+	.free		= zfs_rs_free_fc,
 };
 
 static int zfs_rs_init_fs_context(struct fs_context *fc)
 {
+	struct zfs_rs_fc_private *priv;
+
+	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
+	fc->fs_private = priv;
 	fc->ops = &zfs_rs_context_ops;
 	fc->sb_flags |= SB_RDONLY;
 	return 0;
@@ -109,6 +380,7 @@ static struct file_system_type zfs_rs_fs_type = {
 	.owner		= THIS_MODULE,
 	.name		= "zfs_rs",
 	.init_fs_context = zfs_rs_init_fs_context,
+	.parameters	= zfs_rs_param_specs,
 	.kill_sb	= kill_block_super,
 	.fs_flags	= FS_REQUIRES_DEV,
 };
@@ -116,6 +388,8 @@ MODULE_ALIAS_FS("zfs_rs");
 
 int zfs_rs_shim_register(void)
 {
+	pr_info("zfs_rs: core probe %d, kcore version %d\n",
+		zfsrs_core_probe(), zfsrs_core_version());
 	return register_filesystem(&zfs_rs_fs_type);
 }
 

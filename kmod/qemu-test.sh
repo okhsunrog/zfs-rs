@@ -36,13 +36,26 @@ mount -t devtmpfs none /dev
 echo "=== zfs_rs qemu test ==="
 insmod /zfs_rs.ko && echo "insmod: OK"
 grep -q zfs_rs /proc/filesystems && echo "registered: OK"
-if mount -t zfs_rs -o ro /dev/vda /mnt; then
-    echo "mount: OK"
+if mount -t zfs_rs -o ro,dataset=data /dev/vda /mnt; then
+    echo "mount dataset=data: OK"
     echo "--- ls -la /mnt ---"
     ls -la /mnt
+    echo "--- cat hello.txt ---"
+    cat /mnt/hello.txt
+    echo "--- md5sum rand.bin ---"
+    md5sum /mnt/rand.bin
+    echo "--- stat sub ---"
+    ls -la /mnt/sub
     umount /mnt && echo "umount: OK"
 else
     echo "mount: FAILED"
+fi
+if mount -t zfs_rs -o ro /dev/vda /mnt; then
+    echo "mount root dataset: OK"
+    ls -la /mnt
+    umount /mnt && echo "umount root: OK"
+else
+    echo "mount root: FAILED"
 fi
 rmmod zfs_rs && echo "rmmod: OK"
 echo "--- dmesg (zfs_rs) ---"

@@ -3,27 +3,22 @@
 # compiled the kernel's rust/ crates (rmeta metadata is version-locked).
 # Our kernels are clang-built, hence LLVM=1.
 #
-# Toolchain resolution (from $(KDIR), so QEMU/foreign-kernel builds pick
-# the right compiler, not the running kernel's):
-#  1. $(KDIR)/rust-toolchain-name — shipped by linux-okhsunrog headers
-#     since the dated-nightly pin; names the exact rustup toolchain that
-#     built the kernel. Used for BOTH the kernel-rust objects and the
-#     zfs-kcore staticlib (one compiler for everything).
-#  2. Legacy fallback (pinned-*stable* kernels, pre rust-toolchain-name):
-#     version parsed from $(KDIR)/.config; the staticlib then builds with
-#     the floating `nightly` (-Zbuild-std needs nightly), which is why the
-#     target-spec normalization below exists.
+# Toolchain resolution: $(KDIR)/rust-toolchain-name — shipped by
+# linux-okhsunrog headers since the dated-nightly pin — names the exact
+# rustup toolchain that built the kernel. It is used for BOTH the
+# kernel-rust objects and the zfs-kcore staticlib: one compiler for
+# everything (the pin is a nightly precisely so -Zbuild-std works, and the
+# kernel's scripts/target.json is generated and consumed by the same
+# rustc, so there is no spec-format skew). Kernels without the file are
+# not supported: their rmeta is locked to a compiler we can't identify.
 KDIR ?= /lib/modules/$(shell uname -r)/build
 
 KRUST_NAME := $(shell cat $(KDIR)/rust-toolchain-name 2>/dev/null)
-ifneq ($(KRUST_NAME),)
+ifeq ($(KRUST_NAME),)
+$(error $(KDIR) has no rust-toolchain-name; build against a linux-okhsunrog kernel with the pinned-nightly toolchain (headers >= the _rust_toolchain nightly pin))
+endif
 RUSTC ?= $(shell rustup which --toolchain $(KRUST_NAME) rustc 2>/dev/null || echo rustc)
 KCORE_TOOLCHAIN := $(KRUST_NAME)
-else
-KRUST_VER := $(shell sed -n 's/^CONFIG_RUSTC_VERSION_TEXT="rustc \([^ ]*\).*/\1/p' $(KDIR)/.config 2>/dev/null)
-RUSTC ?= $(shell rustup which --toolchain $(KRUST_VER) rustc 2>/dev/null || echo rustc)
-KCORE_TOOLCHAIN := nightly
-endif
 
 # Flags for the staticlib build, mirroring the target kernel's
 # KBUILD_RUSTFLAGS for x86 (incl. IBT and debug-kernel checks). Re-check
@@ -42,9 +37,6 @@ default: core
 
 core:
 	cp $(KDIR)/scripts/target.json $(CURDIR)/zfs-kernel-target.json
-	# No-op when the kernel and staticlib share one toolchain; needed on
-	# the legacy path where a newer nightly reads a 1.97-era spec.
-	sed -i 's/"x86-softfloat"/"softfloat"/' $(CURDIR)/zfs-kernel-target.json
 	cd $(CURDIR)/../crates/zfs-kcore && \
 	    RUSTFLAGS="$(KCORE_RUSTFLAGS)" cargo +$(KCORE_TOOLCHAIN) build --release \
 	    -Zbuild-std=core,alloc -Zjson-target-spec \

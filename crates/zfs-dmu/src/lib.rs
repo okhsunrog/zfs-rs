@@ -195,11 +195,36 @@ pub mod zap {
     const ZAP_CHUNK_ARRAY: u8 = 251;
     const CHAIN_END: u16 = 0xffff;
 
-    /// Enumerate all (u64-valued) entries of a ZAP object.
-    pub fn entries<V: Vdev>(
+    /// A ZAP value in raw form: `intlen`-sized big-endian integers.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RawValue {
+        pub intlen: u8,
+        pub data: Vec<u8>,
+    }
+
+    impl RawValue {
+        /// The value as a single u64, when it is one.
+        pub fn as_u64(&self) -> Option<u64> {
+            (self.intlen == 8 && self.data.len() >= 8)
+                .then(|| u64::from_be_bytes(self.data[0..8].try_into().unwrap()))
+        }
+
+        /// The value as a u16 array (e.g. SA layout attribute lists).
+        pub fn as_u16s(&self) -> Option<Vec<u16>> {
+            (self.intlen == 2).then(|| {
+                self.data
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes(c.try_into().unwrap()))
+                    .collect()
+            })
+        }
+    }
+
+    /// Enumerate all entries of a ZAP object with raw values.
+    pub fn raw_entries<V: Vdev>(
         os: &Objset<'_, V>,
         dn: &DnodePhys,
-    ) -> Result<Vec<(String, u64)>> {
+    ) -> Result<Vec<(String, RawValue)>> {
         let block = os.read_block(dn, 0)?;
         if block.len() < MZAP_ENT_LEN {
             return Err(DmuError::Corrupt("zap block too short"));
@@ -211,7 +236,19 @@ pub mod zap {
         }
     }
 
-    fn micro_entries(block: &[u8]) -> Result<Vec<(String, u64)>> {
+    /// Enumerate the u64-valued entries of a ZAP object (non-u64 values are
+    /// skipped), which is all the MOS/DSL/directory walks need.
+    pub fn entries<V: Vdev>(
+        os: &Objset<'_, V>,
+        dn: &DnodePhys,
+    ) -> Result<Vec<(String, u64)>> {
+        Ok(raw_entries(os, dn)?
+            .into_iter()
+            .filter_map(|(name, v)| v.as_u64().map(|v| (name, v)))
+            .collect())
+    }
+
+    fn micro_entries(block: &[u8]) -> Result<Vec<(String, RawValue)>> {
         let mut out = Vec::new();
         for chunk in block[MZAP_ENT_LEN..].chunks_exact(MZAP_ENT_LEN) {
             let value = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
@@ -222,7 +259,10 @@ pub mod zap {
             }
             let name = core::str::from_utf8(&name[..len])
                 .map_err(|_| DmuError::Corrupt("non-UTF-8 zap name"))?;
-            out.push((String::from(name), value));
+            out.push((
+                String::from(name),
+                RawValue { intlen: 8, data: value.to_be_bytes().to_vec() },
+            ));
         }
         Ok(out)
     }
@@ -233,7 +273,7 @@ pub mod zap {
     fn fat_entries<V: Vdev>(
         os: &Objset<'_, V>,
         dn: &DnodePhys,
-    ) -> Result<Vec<(String, u64)>> {
+    ) -> Result<Vec<(String, RawValue)>> {
         let mut out = Vec::new();
         for blkid in 1..=dn.maxblkid {
             let block = os.read_block(dn, blkid)?;
@@ -247,7 +287,7 @@ pub mod zap {
         Ok(out)
     }
 
-    fn leaf_entries(block: &[u8], out: &mut Vec<(String, u64)>) -> Result<()> {
+    fn leaf_entries(block: &[u8], out: &mut Vec<(String, RawValue)>) -> Result<()> {
         if u32::from_le_bytes(block[24..28].try_into().unwrap()) != ZAP_LEAF_MAGIC {
             return Err(DmuError::Corrupt("bad zap leaf magic"));
         }
@@ -276,14 +316,10 @@ pub mod zap {
             let name = core::str::from_utf8(&name_bytes[..name_len])
                 .map_err(|_| DmuError::Corrupt("non-UTF-8 zap name"))?;
 
-            // Only u64 values matter for MOS/DSL walks; skip the rest.
-            if value_intlen != 8 || value_numints == 0 {
-                continue;
-            }
-            let value_bytes = read_array(&chunks, value_chunk, 8)?;
             // Fat ZAP array values are stored big-endian.
-            let value = u64::from_be_bytes(value_bytes[0..8].try_into().unwrap());
-            out.push((String::from(name), value));
+            let value_len = value_intlen as usize * value_numints as usize;
+            let data = read_array(&chunks, value_chunk, value_len)?;
+            out.push((String::from(name), RawValue { intlen: value_intlen, data }));
         }
         Ok(())
     }

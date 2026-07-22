@@ -59,7 +59,7 @@ so the kernel build can use kernel mutexes.
 2. **M2 — import** ✅ (2026-07-22): pick best uberblock, walk MOS from rootbp: blkptr read
    path with sha256/fletcher verify + lz4, dnode/objset parsing, list
    datasets via DSL ZAPs (`zfs-inspect datasets` ≈ `zdb -d`).
-3. **M3 — read files**: ZPL layer — directory ZAP lookup, SA-based znodes,
+3. **M3 — read files** ✅ (2026-07-22): ZPL layer — directory ZAP lookup, SA-based znodes,
    file content reads incl. indirect blocks (`zfs-inspect cat <dataset> <path>`).
 4. **M4 — breadth**: raidz reading, gang blocks, compression matrix, holes;
    fuzzing the parsers (cargo-fuzz) against corrupted images.

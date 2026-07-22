@@ -308,6 +308,7 @@ dependencies = [
  "zfs-dmu",
  "zfs-ondisk",
  "zfs-spa",
+ "zfs-zpl",
 ]
 
 [[package]]
@@ -325,4 +326,13 @@ version = "0.1.0"
 dependencies = [
  "lz4_flex",
  "zfs-ondisk",
+]
+
+[[package]]
+name = "zfs-zpl"
+version = "0.1.0"
+dependencies = [
+ "zfs-dmu",
+ "zfs-ondisk",
+ "zfs-spa",
 ]

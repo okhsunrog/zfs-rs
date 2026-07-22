@@ -1,0 +1,11 @@
+[package]
+name = "zfs-zpl"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+zfs-dmu = { version = "0.1.0", path = "../zfs-dmu" }
+zfs-ondisk = { version = "0.1.0", path = "../zfs-ondisk" }
+zfs-spa = { version = "0.1.0", path = "../zfs-spa" }

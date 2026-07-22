@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use zfs_dmu::{Objset, dsl};
+use zfs_zpl::{FileType, Zpl};
 use zfs_ondisk::blkptr::Bp;
 use zfs_ondisk::label::{self, CksumStatus, Label};
 use zfs_ondisk::nvlist::{NvList, NvValue};
@@ -33,13 +34,110 @@ enum Command {
     },
     /// Import the pool read-only and list its datasets (like `zdb -d`).
     Datasets { path: PathBuf },
+    /// List a directory inside a dataset.
+    Ls {
+        path: PathBuf,
+        /// Dataset name, with or without the pool prefix (e.g. `data/sub`).
+        dataset: String,
+        #[arg(default_value = "/")]
+        dir: String,
+    },
+    /// Write a file's contents to stdout.
+    Cat {
+        path: PathBuf,
+        dataset: String,
+        file: String,
+    },
 }
 
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Labels { path, all_uberblocks } => labels(&path, all_uberblocks),
         Command::Datasets { path } => datasets(&path),
+        Command::Ls { path, dataset, dir } => ls(&path, &dataset, &dir),
+        Command::Cat { path, dataset, file } => cat(&path, &dataset, &file),
     }
+}
+
+/// Open a dataset by name and hand a mounted `Zpl` view to `f`.
+fn with_zpl(
+    path: &PathBuf,
+    dataset: &str,
+    f: impl FnOnce(&Zpl<'_, FileVdev>) -> Result<()>,
+) -> Result<()> {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let (config, ub) = best_uberblock(&mut file)?;
+    let pool_name = config.get_str("name").context("pool config has no name")?;
+    let spa = Spa::new(FileVdev(file));
+    let mos = Objset::open(&spa, &ub.rootbp)
+        .map_err(|e| anyhow::anyhow!("opening MOS: {e:?}"))?;
+    let all = dsl::list_datasets(&mos, pool_name)
+        .map_err(|e| anyhow::anyhow!("walking DSL tree: {e:?}"))?;
+    let entry = all
+        .iter()
+        .find(|d| {
+            d.name == dataset
+                || d.name.strip_prefix(pool_name).map(|s| s.trim_start_matches('/'))
+                    == Some(dataset)
+        })
+        .with_context(|| format!("dataset '{dataset}' not found"))?;
+    let head = entry
+        .head
+        .as_ref()
+        .with_context(|| format!("'{}' has no head dataset", entry.name))?;
+    let os = Objset::open(&spa, &head.bp)
+        .map_err(|e| anyhow::anyhow!("opening dataset objset: {e:?}"))?;
+    let zpl = Zpl::open(os).map_err(|e| anyhow::anyhow!("mounting dataset: {e:?}"))?;
+    f(&zpl)
+}
+
+fn ls(path: &PathBuf, dataset: &str, dir: &str) -> Result<()> {
+    with_zpl(path, dataset, |zpl| {
+        let (obj, ftype) = zpl
+            .resolve(dir)
+            .map_err(|e| anyhow::anyhow!("resolving '{dir}': {e:?}"))?;
+        if ftype != FileType::Dir {
+            bail!("'{dir}' is not a directory");
+        }
+        for entry in zpl.readdir(obj).map_err(|e| anyhow::anyhow!("readdir: {e:?}"))? {
+            let znode = zpl
+                .stat(entry.obj)
+                .map_err(|e| anyhow::anyhow!("stat obj {}: {e:?}", entry.obj))?;
+            let tchar = match entry.ftype {
+                FileType::Dir => 'd',
+                FileType::Regular => '-',
+                FileType::Symlink => 'l',
+                _ => '?',
+            };
+            println!(
+                "{tchar}{:03o} {:>4}:{:<4} {:>10} obj {:>6}  {}",
+                znode.mode & 0o7777,
+                znode.uid,
+                znode.gid,
+                znode.size,
+                entry.obj,
+                entry.name
+            );
+        }
+        Ok(())
+    })
+}
+
+fn cat(path: &PathBuf, dataset: &str, file: &str) -> Result<()> {
+    with_zpl(path, dataset, |zpl| {
+        let (obj, ftype) = zpl
+            .resolve(file)
+            .map_err(|e| anyhow::anyhow!("resolving '{file}': {e:?}"))?;
+        if ftype != FileType::Regular {
+            bail!("'{file}' is not a regular file");
+        }
+        let data = zpl
+            .read_file(obj)
+            .map_err(|e| anyhow::anyhow!("reading '{file}': {e:?}"))?;
+        use std::io::Write;
+        std::io::stdout().lock().write_all(&data)?;
+        Ok(())
+    })
 }
 
 /// A plain file (or block device) as a leaf vdev.

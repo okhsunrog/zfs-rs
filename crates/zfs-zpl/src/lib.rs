@@ -1,0 +1,314 @@
+//! ZPL layer: the POSIX filesystem view of a ZFS dataset objset.
+//!
+//! Directories are ZAP objects (name -> object + type), file/dir metadata
+//! lives in dnode bonus buffers as SA (system attribute) bundles, file
+//! content is the object's data blocks. `no_std + alloc`; read-only.
+
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use zfs_dmu::{DmuError, Objset, zap};
+use zfs_spa::Vdev;
+
+/// Object number of the ZPL master node in every ZFS dataset objset.
+pub const MASTER_NODE_OBJ: u64 = 1;
+/// `dmu_objset_type_t` for a ZPL dataset.
+pub const DMU_OST_ZFS: u64 = 2;
+/// `DMU_OT_SA`: bonus type of SA-based znodes.
+pub const DMU_OT_SA: u8 = 44;
+
+const SA_MAGIC: u32 = 0x2F505A;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ZplError {
+    Dmu(DmuError),
+    /// The objset is not a ZPL dataset.
+    NotZpl,
+    /// Path component not found.
+    NotFound,
+    /// Path component is not a directory.
+    NotADirectory,
+    /// Object is not a regular file.
+    NotAFile,
+    Corrupt(&'static str),
+    Unsupported(&'static str),
+}
+
+impl From<DmuError> for ZplError {
+    fn from(e: DmuError) -> Self {
+        match e {
+            DmuError::NotFound => ZplError::NotFound,
+            e => ZplError::Dmu(e),
+        }
+    }
+}
+
+pub type Result<T> = core::result::Result<T, ZplError>;
+
+/// Directory entry types (`DT_*`), from the top 4 bits of a dirent value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileType {
+    Fifo,
+    Char,
+    Dir,
+    Block,
+    Regular,
+    Symlink,
+    Socket,
+    Other(u8),
+}
+
+impl FileType {
+    fn from_dirent(v: u64) -> FileType {
+        match (v >> 60) & 0xf {
+            1 => FileType::Fifo,
+            2 => FileType::Char,
+            4 => FileType::Dir,
+            6 => FileType::Block,
+            8 => FileType::Regular,
+            10 => FileType::Symlink,
+            12 => FileType::Socket,
+            t => FileType::Other(t as u8),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DirEntry {
+    pub name: String,
+    pub obj: u64,
+    pub ftype: FileType,
+}
+
+/// Znode metadata pulled from the SA bundle.
+#[derive(Debug, Clone, Default)]
+pub struct Znode {
+    pub obj: u64,
+    pub mode: u64,
+    pub size: u64,
+    pub uid: u64,
+    pub gid: u64,
+    pub links: u64,
+    pub parent: u64,
+    pub generation: u64,
+    /// [seconds, nanoseconds]
+    pub mtime: [u64; 2],
+    pub crtime: [u64; 2],
+}
+
+/// The SA attribute registry + layouts of one dataset, resolved at mount.
+struct SaContext {
+    /// attr name -> attr number
+    by_name: BTreeMap<String, u16>,
+    /// attr number -> fixed length (0 = variable)
+    lengths: BTreeMap<u16, u16>,
+    /// layout number -> ordered attr numbers
+    layouts: BTreeMap<u16, Vec<u16>>,
+}
+
+impl SaContext {
+    fn load<V: Vdev>(os: &Objset<'_, V>, sa_attrs_obj: u64) -> Result<SaContext> {
+        let sa_dn = os.read_dnode(sa_attrs_obj)?;
+        let registry_obj = zap::lookup(os, &sa_dn, "REGISTRY")?;
+        let layouts_obj = zap::lookup(os, &sa_dn, "LAYOUTS")?;
+
+        let mut by_name = BTreeMap::new();
+        let mut lengths = BTreeMap::new();
+        let reg_dn = os.read_dnode(registry_obj)?;
+        for (name, encoded) in zap::entries(os, &reg_dn)? {
+            let num = (encoded & 0xffff) as u16;
+            let length = ((encoded >> 24) & 0xffff) as u16;
+            by_name.insert(name, num);
+            lengths.insert(num, length);
+        }
+
+        let mut layouts = BTreeMap::new();
+        let lay_dn = os.read_dnode(layouts_obj)?;
+        for (num_str, raw) in zap::raw_entries(os, &lay_dn)? {
+            let layout_num: u16 = num_str
+                .parse()
+                .map_err(|_| ZplError::Corrupt("non-numeric SA layout key"))?;
+            let attrs = raw.as_u16s().ok_or(ZplError::Corrupt("SA layout not u16s"))?;
+            layouts.insert(layout_num, attrs);
+        }
+        Ok(SaContext { by_name, lengths, layouts })
+    }
+
+    /// Locate every attribute of an SA bundle: attr number -> byte range.
+    fn decode(&self, bonus: &[u8]) -> Result<BTreeMap<u16, (usize, usize)>> {
+        if bonus.len() < 8 {
+            return Err(ZplError::Corrupt("SA bonus too short"));
+        }
+        if u32::from_le_bytes(bonus[0..4].try_into().unwrap()) != SA_MAGIC {
+            return Err(ZplError::Corrupt("bad SA magic"));
+        }
+        let layout_info = u16::from_le_bytes(bonus[4..6].try_into().unwrap());
+        let layout_num = layout_info & 0x3ff;
+        let hdrsize = (((layout_info >> 10) & 0x3f) as usize) * 8;
+        let layout = self
+            .layouts
+            .get(&layout_num)
+            .ok_or(ZplError::Corrupt("unknown SA layout"))?;
+
+        let mut var_lengths = Vec::new();
+        let var_count =
+            layout.iter().filter(|n| self.lengths.get(n) == Some(&0)).count();
+        for i in 0..var_count {
+            let at = 6 + i * 2;
+            if at + 2 > hdrsize.max(8) {
+                return Err(ZplError::Corrupt("SA header too small for lengths"));
+            }
+            var_lengths.push(u16::from_le_bytes(bonus[at..at + 2].try_into().unwrap()));
+        }
+
+        let mut offsets = BTreeMap::new();
+        let mut at = hdrsize;
+        let mut var_i = 0;
+        for &attr in layout {
+            let len = match self.lengths.get(&attr) {
+                Some(0) => {
+                    let l = var_lengths[var_i] as usize;
+                    var_i += 1;
+                    l
+                }
+                Some(&l) => l as usize,
+                None => return Err(ZplError::Corrupt("layout refers to unknown attr")),
+            };
+            if at + len > bonus.len() {
+                return Err(ZplError::Corrupt("SA attr overflows bonus"));
+            }
+            offsets.insert(attr, (at, len));
+            at += len;
+        }
+        Ok(offsets)
+    }
+}
+
+/// A read-only view of one mounted ZPL dataset.
+pub struct Zpl<'a, V: Vdev> {
+    os: Objset<'a, V>,
+    sa: SaContext,
+    pub root_obj: u64,
+}
+
+impl<'a, V: Vdev> Zpl<'a, V> {
+    /// "Mount" a dataset objset: read the master node and SA registry.
+    pub fn open(os: Objset<'a, V>) -> Result<Zpl<'a, V>> {
+        if os.os_type != DMU_OST_ZFS {
+            return Err(ZplError::NotZpl);
+        }
+        let master = os.read_dnode(MASTER_NODE_OBJ)?;
+        let root_obj = zap::lookup(&os, &master, "ROOT")?;
+        let sa_attrs_obj = zap::lookup(&os, &master, "SA_ATTRS")?;
+        let sa = SaContext::load(&os, sa_attrs_obj)?;
+        Ok(Zpl { os, sa, root_obj })
+    }
+
+    fn sa_u64(
+        &self,
+        bonus: &[u8],
+        offsets: &BTreeMap<u16, (usize, usize)>,
+        name: &str,
+    ) -> Option<u64> {
+        let num = self.sa.by_name.get(name)?;
+        let &(at, len) = offsets.get(num)?;
+        (len >= 8).then(|| u64::from_le_bytes(bonus[at..at + 8].try_into().unwrap()))
+    }
+
+    fn sa_2u64(
+        &self,
+        bonus: &[u8],
+        offsets: &BTreeMap<u16, (usize, usize)>,
+        name: &str,
+    ) -> Option<[u64; 2]> {
+        let num = self.sa.by_name.get(name)?;
+        let &(at, len) = offsets.get(num)?;
+        (len >= 16).then(|| {
+            [
+                u64::from_le_bytes(bonus[at..at + 8].try_into().unwrap()),
+                u64::from_le_bytes(bonus[at + 8..at + 16].try_into().unwrap()),
+            ]
+        })
+    }
+
+    /// Read an object's znode metadata from its SA bonus.
+    pub fn stat(&self, obj: u64) -> Result<Znode> {
+        let dn = self.os.read_dnode(obj)?;
+        if dn.bonustype != DMU_OT_SA {
+            return Err(ZplError::Unsupported("non-SA znode (legacy bonus)"));
+        }
+        let offsets = self.sa.decode(&dn.bonus)?;
+        let b = &dn.bonus;
+        Ok(Znode {
+            obj,
+            mode: self.sa_u64(b, &offsets, "ZPL_MODE").unwrap_or(0),
+            size: self.sa_u64(b, &offsets, "ZPL_SIZE").unwrap_or(0),
+            uid: self.sa_u64(b, &offsets, "ZPL_UID").unwrap_or(0),
+            gid: self.sa_u64(b, &offsets, "ZPL_GID").unwrap_or(0),
+            links: self.sa_u64(b, &offsets, "ZPL_LINKS").unwrap_or(0),
+            parent: self.sa_u64(b, &offsets, "ZPL_PARENT").unwrap_or(0),
+            generation: self.sa_u64(b, &offsets, "ZPL_GEN").unwrap_or(0),
+            mtime: self.sa_2u64(b, &offsets, "ZPL_MTIME").unwrap_or([0; 2]),
+            crtime: self.sa_2u64(b, &offsets, "ZPL_CRTIME").unwrap_or([0; 2]),
+        })
+    }
+
+    /// List a directory object.
+    pub fn readdir(&self, dir_obj: u64) -> Result<Vec<DirEntry>> {
+        let dn = self.os.read_dnode(dir_obj)?;
+        let mut entries: Vec<DirEntry> = zap::entries(&self.os, &dn)?
+            .into_iter()
+            .map(|(name, v)| DirEntry {
+                name,
+                obj: v & ((1 << 48) - 1),
+                ftype: FileType::from_dirent(v),
+            })
+            .collect();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
+    }
+
+    /// Resolve a `/`-separated path from the root directory to an object.
+    pub fn resolve(&self, path: &str) -> Result<(u64, FileType)> {
+        let mut obj = self.root_obj;
+        let mut ftype = FileType::Dir;
+        for comp in path.split('/').filter(|c| !c.is_empty() && *c != ".") {
+            if ftype != FileType::Dir {
+                return Err(ZplError::NotADirectory);
+            }
+            let entry = self
+                .readdir(obj)?
+                .into_iter()
+                .find(|e| e.name == comp)
+                .ok_or(ZplError::NotFound)?;
+            obj = entry.obj;
+            ftype = entry.ftype;
+        }
+        Ok((obj, ftype))
+    }
+
+    /// Read a regular file's full contents.
+    pub fn read_file(&self, obj: u64) -> Result<Vec<u8>> {
+        let znode = self.stat(obj)?;
+        let dn = self.os.read_dnode(obj)?;
+        let size = znode.size as usize;
+        let mut out = Vec::with_capacity(size);
+        for blkid in 0..=dn.maxblkid {
+            if out.len() >= size {
+                break;
+            }
+            let block = self.os.read_block(&dn, blkid)?;
+            out.extend_from_slice(&block);
+        }
+        if out.len() < size {
+            return Err(ZplError::Corrupt("file data shorter than SA size"));
+        }
+        out.truncate(size);
+        Ok(out)
+    }
+}

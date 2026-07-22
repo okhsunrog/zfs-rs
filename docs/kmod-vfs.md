@@ -83,3 +83,14 @@ clean umount/rmmod; `fill_super` logged the Rust probe return. Proven:
 
 Wiring the real `zfsrs_*` surface to the core crates is the next phase
 (M6 proper).
+
+## Testing policy
+
+From the M6 wiring onward, all in-kernel testing runs in QEMU
+(`kmod/qemu-test.sh`): it builds the module against the extracted
+`development` kernel (QEMU profile, `~/tmp_zfs/qemu-dev`), packs it into a
+busybox initramfs, attaches the vdev image as a read-only virtio disk, and
+runs insmod/mount/ls/umount/rmmod inside the guest (~3 s per cycle). The
+host is only used for compilation. Rationale: once real parsing and the
+custom allocator run in kernel space, a bug in the unsafe boundary can
+corrupt arbitrary kernel memory — not a risk to take on a live system.

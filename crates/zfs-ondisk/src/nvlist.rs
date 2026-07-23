@@ -27,6 +27,8 @@ pub enum NvValue {
     U32(u32),
     I32(i32),
     String(String),
+    /// DATA_TYPE_BYTE_ARRAY (e.g. an xattr value).
+    Bytes(Vec<u8>),
     U64Array(Vec<u64>),
     StringArray(Vec<String>),
     List(NvList),
@@ -176,6 +178,7 @@ const DT_UINT32: i32 = 6;
 const DT_INT64: i32 = 7;
 const DT_UINT64: i32 = 8;
 const DT_STRING: i32 = 9;
+const DT_BYTE_ARRAY: i32 = 10;
 const DT_UINT64_ARRAY: i32 = 16;
 const DT_STRING_ARRAY: i32 = 17;
 const DT_NVLIST: i32 = 19;
@@ -196,6 +199,8 @@ fn parse_value(xdr: &mut Xdr, ty: i32, nelem: u32, depth: u32) -> Result<NvValue
         DT_INT64 => NvValue::I64(xdr.u64()? as i64),
         DT_UINT64 => NvValue::U64(xdr.u64()?),
         DT_STRING => NvValue::String(xdr.string()?),
+        // xdr_opaque: nelem bytes padded to a 4-byte boundary.
+        DT_BYTE_ARRAY => NvValue::Bytes(xdr.opaque(nelem as usize)?.to_vec()),
         DT_UINT64_ARRAY => {
             let mut vals = Vec::with_capacity(nelem as usize);
             for _ in 0..nelem {

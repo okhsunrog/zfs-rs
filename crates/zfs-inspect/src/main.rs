@@ -69,6 +69,15 @@ enum Command {
         path: PathBuf,
         dataset: String,
     },
+    /// List a file's extended attributes, or print one with `--name`.
+    Xattr {
+        path: PathBuf,
+        dataset: String,
+        file: String,
+        /// Print this attribute's value instead of listing names.
+        #[arg(long)]
+        name: Option<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -80,7 +89,32 @@ fn main() -> Result<()> {
         Command::Blocks { path, dataset, file, dump } => blocks(&path, &dataset, &file, dump),
         Command::Readlink { path, dataset, link } => readlink(&path, &dataset, &link),
         Command::Snapshots { path, dataset } => snapshots(&path, &dataset),
+        Command::Xattr { path, dataset, file, name } => xattr(&path, &dataset, &file, name),
     }
+}
+
+fn xattr(path: &PathBuf, dataset: &str, file: &str, name: Option<String>) -> Result<()> {
+    with_zpl(path, dataset, |zpl| {
+        let (obj, _) = zpl
+            .resolve(file)
+            .map_err(|e| anyhow::anyhow!("resolving '{file}': {e:?}"))?;
+        match name {
+            None => {
+                for n in zpl.list_xattr(obj).map_err(|e| anyhow::anyhow!("{e:?}"))? {
+                    println!("{n}");
+                }
+            }
+            Some(n) => {
+                let v = zpl
+                    .get_xattr(obj, &n)
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?
+                    .with_context(|| format!("no such xattr '{n}'"))?;
+                use std::io::Write;
+                std::io::stdout().lock().write_all(&v)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 fn snapshots(path: &PathBuf, dataset: &str) -> Result<()> {
@@ -411,6 +445,7 @@ fn print_nvlist(nv: &NvList, depth: usize) {
             NvValue::U32(v) => println!("{pad}{name}: {v}"),
             NvValue::I32(v) => println!("{pad}{name}: {v}"),
             NvValue::String(s) => println!("{pad}{name}: '{s}'"),
+            NvValue::Bytes(b) => println!("{pad}{name}: <{} bytes>", b.len()),
             NvValue::U64Array(a) => println!("{pad}{name}: {a:?}"),
             NvValue::StringArray(a) => println!("{pad}{name}: {a:?}"),
             NvValue::List(l) => {

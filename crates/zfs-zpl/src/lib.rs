@@ -272,27 +272,75 @@ impl<'a, V: Vdev> Zpl<'a, V> {
         })
     }
 
-    /// Read a symlink's target. `ZPL_SYMLINK` lives in the bonus SA bundle
-    /// for short targets; longer ones spill into the dnode's spill block,
-    /// which holds a second SA bundle in the same format.
+    /// Raw bytes of a named SA attribute, from the bonus bundle or, if it
+    /// spilled, the dnode's spill block (a second SA bundle in the same
+    /// format). `None` if the attribute is absent.
+    fn sa_bytes(&self, dn: &zfs_dmu::DnodePhys, name: &str) -> Result<Option<Vec<u8>>> {
+        let Some(&num) = self.sa.by_name.get(name) else { return Ok(None) };
+        let offsets = self.sa.decode(&dn.bonus)?;
+        if let Some(&(at, len)) = offsets.get(&num) {
+            return Ok(Some(dn.bonus[at..at + len].to_vec()));
+        }
+        if let Some(spill_bp) = &dn.spill {
+            let spill = self.os.read_bp(spill_bp).map_err(ZplError::Dmu)?;
+            let offsets = self.sa.decode(&spill)?;
+            if let Some(&(at, len)) = offsets.get(&num) {
+                return Ok(Some(spill[at..at + len].to_vec()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read a symlink's target (the `ZPL_SYMLINK` SA attribute).
     pub fn readlink(&self, obj: u64) -> Result<Vec<u8>> {
         let dn = self.os.read_dnode(obj)?;
         if dn.bonustype != DMU_OT_SA {
             return Err(ZplError::Unsupported("non-SA znode (legacy bonus)"));
         }
-        let num = *self.sa.by_name.get("ZPL_SYMLINK").ok_or(ZplError::NotFound)?;
+        self.sa_bytes(&dn, "ZPL_SYMLINK")?.ok_or(ZplError::NotFound)
+    }
 
-        // ZPL_SYMLINK is a variable-length attribute, so its SA slot length
-        // is exactly the target length. Try the bonus, then the spill.
-        let offsets = self.sa.decode(&dn.bonus)?;
-        if let Some(&(at, len)) = offsets.get(&num) {
-            return Ok(dn.bonus[at..at + len].to_vec());
+    /// List an object's extended-attribute names. ZFS stores xattrs either
+    /// as an nvlist in the `ZPL_DXATTR` SA attribute (`xattr=sa`) or in a
+    /// hidden directory named by `ZPL_XATTR` (`xattr=dir`, the default);
+    /// both are checked.
+    pub fn list_xattr(&self, obj: u64) -> Result<Vec<String>> {
+        let dn = self.os.read_dnode(obj)?;
+        let mut names = Vec::new();
+        if let Some(blob) = self.sa_bytes(&dn, "ZPL_DXATTR")?
+            && let Ok(nv) = zfs_ondisk::nvlist::NvList::parse(&blob)
+        {
+            names.extend(nv.pairs.iter().map(|(n, _)| n.clone()));
         }
-        let spill_bp = dn.spill.as_ref().ok_or(ZplError::NotFound)?;
-        let spill = self.os.read_bp(spill_bp).map_err(ZplError::Dmu)?;
-        let offsets = self.sa.decode(&spill)?;
-        let &(at, len) = offsets.get(&num).ok_or(ZplError::NotFound)?;
-        Ok(spill[at..at + len].to_vec())
+        if let Some(dir) = self.xattr_dir(&dn) {
+            names.extend(self.readdir(dir)?.into_iter().map(|e| e.name));
+        }
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+
+    /// Get one extended attribute's value (SA nvlist or xattr directory).
+    pub fn get_xattr(&self, obj: u64, name: &str) -> Result<Option<Vec<u8>>> {
+        let dn = self.os.read_dnode(obj)?;
+        if let Some(blob) = self.sa_bytes(&dn, "ZPL_DXATTR")?
+            && let Ok(nv) = zfs_ondisk::nvlist::NvList::parse(&blob)
+            && let Some(zfs_ondisk::nvlist::NvValue::Bytes(v)) = nv.get(name)
+        {
+            return Ok(Some(v.clone()));
+        }
+        if let Some(dir) = self.xattr_dir(&dn)
+            && let Ok((xobj, _)) = self.lookup(dir, name)
+        {
+            return Ok(Some(self.read_file(xobj)?));
+        }
+        Ok(None)
+    }
+
+    /// The hidden xattr directory object of a znode (`ZPL_XATTR`), if any.
+    fn xattr_dir(&self, dn: &zfs_dmu::DnodePhys) -> Option<u64> {
+        let offsets = self.sa.decode(&dn.bonus).ok()?;
+        self.sa_u64(&dn.bonus, &offsets, "ZPL_XATTR").filter(|&o| o != 0)
     }
 
     /// List a directory object.

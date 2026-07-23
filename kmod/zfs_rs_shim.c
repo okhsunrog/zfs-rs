@@ -17,6 +17,7 @@
 #include <linux/slab.h>
 #include <linux/statfs.h>
 #include <linux/uio.h>
+#include <linux/xattr.h>
 
 #define ZFS_RS_SUPER_MAGIC 0x7a5f5253 /* "z_RS" */
 
@@ -56,6 +57,10 @@ s64 zfsrs_read(const struct zfsrs_fs *fs, u64 obj, u64 off, u8 *buf,
 s64 zfsrs_readlink(const struct zfsrs_fs *fs, u64 obj, u8 *buf,
 		   unsigned long len);
 void zfsrs_statfs(const struct zfsrs_fs *fs, u64 *total, u64 *used);
+s64 zfsrs_getxattr(const struct zfsrs_fs *fs, u64 obj, const char *name,
+		   u8 *buf, unsigned long len);
+s64 zfsrs_listxattr(const struct zfsrs_fs *fs, u64 obj, u8 *buf,
+		    unsigned long len);
 
 /* Called from Rust module init/exit. */
 int zfs_rs_shim_register(void);
@@ -146,9 +151,68 @@ static const char *zfs_rs_get_link(struct dentry *dentry, struct inode *inode,
 	return target;
 }
 
+static ssize_t zfs_rs_listxattr(struct dentry *dentry, char *buffer,
+				size_t size);
+
 static const struct inode_operations zfs_rs_symlink_iops = {
-	.get_link = zfs_rs_get_link,
+	.get_link	= zfs_rs_get_link,
+	.listxattr	= zfs_rs_listxattr,
 };
+
+/* Regular files: no ops of their own except xattr listing. */
+static const struct inode_operations zfs_rs_file_iops = {
+	.listxattr	= zfs_rs_listxattr,
+};
+
+/* ---------------- extended attributes ---------------- */
+
+/* One prefix-based handler per namespace; get() rebuilds the full name
+ * (prefix + suffix) and forwards to the core. */
+static int zfs_rs_xattr_get(const struct xattr_handler *handler,
+			    struct dentry *dentry, struct inode *inode,
+			    const char *name, void *buffer, size_t size)
+{
+	char full[XATTR_NAME_MAX + 1];
+	int n;
+	s64 r;
+
+	n = snprintf(full, sizeof(full), "%s%s", handler->prefix, name);
+	if (n < 0 || n >= (int)sizeof(full))
+		return -ERANGE;
+	r = zfsrs_getxattr(sb_fs(inode->i_sb), inode->i_ino, full, buffer,
+			   size);
+	return (int)r;
+}
+
+static const struct xattr_handler zfs_rs_xattr_user = {
+	.prefix	= XATTR_USER_PREFIX,
+	.get	= zfs_rs_xattr_get,
+};
+static const struct xattr_handler zfs_rs_xattr_trusted = {
+	.prefix	= XATTR_TRUSTED_PREFIX,
+	.get	= zfs_rs_xattr_get,
+};
+static const struct xattr_handler zfs_rs_xattr_security = {
+	.prefix	= XATTR_SECURITY_PREFIX,
+	.get	= zfs_rs_xattr_get,
+};
+
+static const struct xattr_handler * const zfs_rs_xattr_handlers[] = {
+	&zfs_rs_xattr_user,
+	&zfs_rs_xattr_trusted,
+	&zfs_rs_xattr_security,
+	NULL,
+};
+
+/* i_op->listxattr: enumerate real names (the handlers above only resolve
+ * prefixes for get). Returns the NUL-separated name list. */
+static ssize_t zfs_rs_listxattr(struct dentry *dentry, char *buffer,
+				size_t size)
+{
+	struct inode *inode = d_inode(dentry);
+
+	return zfsrs_listxattr(sb_fs(inode->i_sb), inode->i_ino, buffer, size);
+}
 
 /* ---------------- inodes ---------------- */
 
@@ -189,6 +253,7 @@ static struct inode *zfs_rs_iget(struct super_block *sb, u64 obj)
 		inode->i_fop = &zfs_rs_dir_fops;
 		break;
 	case S_IFREG:
+		inode->i_op = &zfs_rs_file_iops;
 		inode->i_fop = &zfs_rs_file_fops;
 		break;
 	case S_IFLNK:
@@ -227,6 +292,7 @@ static struct dentry *zfs_rs_lookup(struct inode *dir, struct dentry *dentry,
 
 static const struct inode_operations zfs_rs_dir_iops = {
 	.lookup		= zfs_rs_lookup,
+	.listxattr	= zfs_rs_listxattr,
 };
 
 struct zfs_rs_readdir_ctx {
@@ -450,6 +516,7 @@ static int zfs_rs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
 	sb->s_time_gran = 1;
 	sb->s_flags |= SB_RDONLY;
+	sb->s_xattr = zfs_rs_xattr_handlers;
 
 	z = kzalloc(sizeof(*z), GFP_KERNEL);
 	if (!z)

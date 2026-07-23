@@ -13,7 +13,7 @@ use clap::Parser;
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
     LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen,
-    Request,
+    ReplyXattr, Request,
 };
 use zfs_dmu::{Objset, dsl};
 use zfs_spa::file;
@@ -189,6 +189,40 @@ impl Filesystem for ZfsFuse {
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
         match self.zpl.readlink(self.zobj(ino.0)) {
             Ok(target) => reply.data(&target),
+            Err(_) => reply.error(Errno::EIO),
+        }
+    }
+
+    fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+        let Some(name) = name.to_str() else {
+            return reply.error(Errno::ENODATA);
+        };
+        match self.zpl.get_xattr(self.zobj(ino.0), name) {
+            Ok(Some(val)) if size == 0 => reply.size(val.len() as u32),
+            Ok(Some(val)) if (val.len() as u32) <= size => reply.data(&val),
+            Ok(Some(_)) => reply.error(Errno::ERANGE),
+            Ok(None) => reply.error(Errno::ENODATA),
+            Err(_) => reply.error(Errno::EIO),
+        }
+    }
+
+    fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
+        match self.zpl.list_xattr(self.zobj(ino.0)) {
+            Ok(names) => {
+                // The list is the NUL-terminated names concatenated.
+                let mut buf = Vec::new();
+                for n in names {
+                    buf.extend_from_slice(n.as_bytes());
+                    buf.push(0);
+                }
+                if size == 0 {
+                    reply.size(buf.len() as u32);
+                } else if (buf.len() as u32) <= size {
+                    reply.data(&buf);
+                } else {
+                    reply.error(Errno::ERANGE);
+                }
+            }
             Err(_) => reply.error(Errno::EIO),
         }
     }

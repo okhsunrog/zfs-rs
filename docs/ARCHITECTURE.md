@@ -79,9 +79,9 @@ so the kernel build can use kernel mutexes.
    stat, file reads md5-verified in-guest).
 7. **Post-M6 read features** (2026-07-23): symlinks (SA bonus + spill),
    fat-ZAP hash lookup, multi-device pools in-kernel (`devices=`),
-   snapshots (`dataset@snap` — read a snapshot's objset as read-only Zpl,
-   in inspect/fuse/kmod). Verified byte-exact incl. historical file
-   versions.
+   snapshots (`dataset@snap`), xattrs (SA `ZPL_DXATTR` nvlist + dir-based
+   `ZPL_XATTR`, both modes; get/list in inspect/fuse/kmod). Verified
+   byte-exact incl. historical file versions and `getfattr` in-guest.
 8. **Later**: write path (txg engine, allocation), ZIL replay, send/recv,
    encryption, scrub, `.zfs/snapshot` auto-exposure.
 

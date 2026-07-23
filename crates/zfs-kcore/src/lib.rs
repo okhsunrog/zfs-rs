@@ -389,6 +389,74 @@ pub unsafe extern "C" fn zfsrs_readlink(
     }
 }
 
+/// Get an extended attribute's value into `buf`. Returns the length,
+/// `-ENODATA` if absent, or `-ERANGE` if it doesn't fit (`len == 0`
+/// queries the size without copying).
+///
+/// # Safety
+/// `name` is NUL-terminated; `buf` is valid for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zfsrs_getxattr(
+    fs: *const ZfsrsFs,
+    obj: u64,
+    name: *const c_char,
+    buf: *mut u8,
+    len: usize,
+) -> i64 {
+    const ENODATA: c_int = 61;
+    const ERANGE: c_int = 34;
+    let fs = unsafe { &*fs };
+    let Ok(name) = unsafe { CStr::from_ptr(name) }.to_str() else {
+        return -EINVAL as i64;
+    };
+    match fs.zpl.get_xattr(obj, name) {
+        Ok(Some(val)) => {
+            if len == 0 {
+                return val.len() as i64;
+            }
+            if val.len() > len {
+                return -ERANGE as i64;
+            }
+            unsafe { core::ptr::copy_nonoverlapping(val.as_ptr(), buf, val.len()) };
+            val.len() as i64
+        }
+        Ok(None) => -ENODATA as i64,
+        Err(e) => errno_zpl(&e) as i64,
+    }
+}
+
+/// List an object's xattr names as NUL-terminated strings into `buf`.
+/// Returns the total length, or `-ERANGE` if it doesn't fit (`len == 0`
+/// queries the size).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zfsrs_listxattr(
+    fs: *const ZfsrsFs,
+    obj: u64,
+    buf: *mut u8,
+    len: usize,
+) -> i64 {
+    const ERANGE: c_int = 34;
+    let fs = unsafe { &*fs };
+    match fs.zpl.list_xattr(obj) {
+        Ok(names) => {
+            let mut out = alloc::vec::Vec::new();
+            for n in names {
+                out.extend_from_slice(n.as_bytes());
+                out.push(0);
+            }
+            if len == 0 {
+                return out.len() as i64;
+            }
+            if out.len() > len {
+                return -ERANGE as i64;
+            }
+            unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), buf, out.len()) };
+            out.len() as i64
+        }
+        Err(e) => errno_zpl(&e) as i64,
+    }
+}
+
 /// Kept for the shim's early-loading sanity print.
 #[unsafe(no_mangle)]
 pub extern "C" fn zfsrs_core_version() -> c_int {

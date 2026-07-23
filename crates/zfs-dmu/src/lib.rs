@@ -416,17 +416,181 @@ pub mod zap {
         Ok(bytes)
     }
 
-    /// Look one name up in a ZAP object.
+    /// Look one name up in a ZAP object, returning its u64 value.
+    ///
+    /// Micro ZAPs are a single-block scan. Fat ZAPs use the hash path
+    /// (salt+CRC64 hash -> pointer table -> one leaf -> hash chain), which
+    /// is O(1) instead of scanning every leaf; anything the fast path
+    /// doesn't handle falls back to a full scan, so correctness never
+    /// depends on it.
     pub fn lookup<V: Vdev>(
         os: &Objset<'_, V>,
         dn: &DnodePhys,
         name: &str,
     ) -> Result<u64> {
-        entries(os, dn)?
-            .into_iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v)
-            .ok_or(DmuError::NotFound)
+        let block = os.read_block(dn, 0)?;
+        if block.len() < MZAP_ENT_LEN {
+            return Err(DmuError::Corrupt("zap block too short"));
+        }
+        match u64::from_le_bytes(block[0..8].try_into().unwrap()) {
+            ZBT_MICRO => micro_entries(&block)?
+                .into_iter()
+                .find(|(n, _)| n == name)
+                .and_then(|(_, v)| v.as_u64())
+                .ok_or(DmuError::NotFound),
+            ZBT_HEADER => match fat_lookup(os, dn, &block, name)? {
+                Some(v) => v.as_u64().ok_or(DmuError::NotFound),
+                None => Err(DmuError::NotFound),
+            },
+            _ => Err(DmuError::Corrupt("bad zap block type")),
+        }
+    }
+
+    // CRC64 (ECMA-182, reflected) used by the ZAP hash, poly ZFS_CRC64_POLY.
+    const CRC64_POLY: u64 = 0xC96C5795D7870F42;
+
+    const fn crc64_table() -> [u64; 256] {
+        let mut t = [0u64; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut c = i as u64;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 != 0 { (c >> 1) ^ CRC64_POLY } else { c >> 1 };
+                k += 1;
+            }
+            t[i] = c;
+            i += 1;
+        }
+        t
+    }
+    static CRC64: [u64; 256] = crc64_table();
+
+    /// `zap_hash`: CRC64 over salt then the name bytes (excluding the NUL),
+    /// keeping only the top `hashbits` bits.
+    fn zap_hash(salt: u64, name: &str, hashbits: u32) -> u64 {
+        let mut h = salt;
+        for &b in name.as_bytes() {
+            h = (h >> 8) ^ CRC64[((h ^ b as u64) & 0xff) as usize];
+        }
+        h & !((1u64 << (64 - hashbits)) - 1)
+    }
+
+    /// Fat ZAP hash lookup with a scan fallback. `block` is block 0.
+    fn fat_lookup<V: Vdev>(
+        os: &Objset<'_, V>,
+        dn: &DnodePhys,
+        block: &[u8],
+        name: &str,
+    ) -> Result<Option<RawValue>> {
+        let scan = || -> Result<Option<RawValue>> {
+            Ok(fat_entries(os, dn)?.into_iter().find(|(n, _)| n == name).map(|(_, v)| v))
+        };
+        let bsz = dn.datablksz();
+        if !bsz.is_power_of_two() || block.len() < 104 {
+            return scan();
+        }
+        let bshift = bsz.trailing_zeros();
+        let u = |o: usize| u64::from_le_bytes(block[o..o + 8].try_into().unwrap());
+        let zt_blk = u(16);
+        let zt_numblks = u(24);
+        let zt_shift = u(32) as u32;
+        let salt = u(80);
+        let flags = u(96);
+        // Uint64/pre-hashed keys don't take a string name; leave to scan.
+        if flags & 0b110 != 0 || zt_shift == 0 || zt_shift > 48 {
+            return scan();
+        }
+        let hashbits = if flags & 1 != 0 { 48 } else { 28 };
+        let h = zap_hash(salt, name, hashbits);
+        let idx = (h >> (64 - zt_shift)) as usize;
+
+        // Resolve idx -> leaf block id via the pointer table.
+        let leaf_blk = if zt_numblks == 0 {
+            // Embedded in block 0's second half.
+            let word = (1usize << (bshift - 4)) + idx;
+            let at = word * 8;
+            if at + 8 > block.len() {
+                return scan();
+            }
+            u64::from_le_bytes(block[at..at + 8].try_into().unwrap())
+        } else {
+            let per_blk = bsz / 8;
+            let pblk = zt_blk + (idx / per_blk) as u64;
+            if pblk > dn.maxblkid {
+                return scan();
+            }
+            let pt = os.read_block(dn, pblk)?;
+            let at = (idx % per_blk) * 8;
+            if at + 8 > pt.len() {
+                return scan();
+            }
+            u64::from_le_bytes(pt[at..at + 8].try_into().unwrap())
+        };
+
+        if leaf_blk == 0 || leaf_blk > dn.maxblkid {
+            return scan();
+        }
+        let leaf = os.read_block(dn, leaf_blk)?;
+        if leaf.len() != bsz || u64::from_le_bytes(leaf[0..8].try_into().unwrap()) != ZBT_LEAF {
+            return scan();
+        }
+        match leaf_hash_lookup(&leaf, h, name)? {
+            Some(v) => Ok(Some(v)),
+            // Not in the expected leaf: fall back rather than trust our math.
+            None => scan(),
+        }
+    }
+
+    /// Search one leaf block's hash bucket chain for `name` (hash `h`).
+    fn leaf_hash_lookup(leaf: &[u8], h: u64, name: &str) -> Result<Option<RawValue>> {
+        let bshift = leaf.len().trailing_zeros();
+        let leaf_hash_shift = bshift - 5;
+        let n_hash = 1usize << leaf_hash_shift;
+        let prefix_len = u16::from_le_bytes(leaf[32..34].try_into().unwrap()) as u32;
+        let chunks_off = 48 + 2 * n_hash;
+        if chunks_off > leaf.len() {
+            return Err(DmuError::Corrupt("zap leaf hash table too large"));
+        }
+        let nchunks = (leaf.len() - chunks_off) / ZAP_LEAF_CHUNKSIZE;
+        let chunks = Chunks { block: leaf, chunks_off, nchunks };
+
+        let shift = 64 - leaf_hash_shift - prefix_len;
+        let hashidx = ((n_hash as u64 - 1) & (h >> shift)) as usize;
+        let mut chunk = u16::from_le_bytes(
+            leaf[48 + hashidx * 2..48 + hashidx * 2 + 2].try_into().unwrap(),
+        );
+
+        let mut guard = 0;
+        while chunk != CHAIN_END {
+            guard += 1;
+            if guard > nchunks {
+                return Err(DmuError::Corrupt("zap leaf chain loops"));
+            }
+            let c = chunks.get(chunk as usize)?;
+            if c[0] != ZAP_CHUNK_ENTRY {
+                return Err(DmuError::Corrupt("zap chain hits non-entry"));
+            }
+            let le_next = u16::from_le_bytes(c[2..4].try_into().unwrap());
+            let name_chunk = u16::from_le_bytes(c[4..6].try_into().unwrap());
+            let name_numints = u16::from_le_bytes(c[6..8].try_into().unwrap());
+            let value_chunk = u16::from_le_bytes(c[8..10].try_into().unwrap());
+            let value_numints = u16::from_le_bytes(c[10..12].try_into().unwrap());
+            let value_intlen = c[1];
+            let le_hash = u64::from_le_bytes(c[16..24].try_into().unwrap());
+
+            if le_hash == h {
+                let nm = read_array(&chunks, name_chunk, name_numints as usize)?;
+                let nlen = nm.iter().position(|&b| b == 0).unwrap_or(nm.len());
+                if nm[..nlen] == *name.as_bytes() {
+                    let vlen = value_intlen as usize * value_numints as usize;
+                    let data = read_array(&chunks, value_chunk, vlen)?;
+                    return Ok(Some(RawValue { intlen: value_intlen, data }));
+                }
+            }
+            chunk = le_next;
+        }
+        Ok(None)
     }
 }
 

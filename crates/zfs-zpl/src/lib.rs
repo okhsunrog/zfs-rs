@@ -310,6 +310,14 @@ impl<'a, V: Vdev> Zpl<'a, V> {
         Ok(entries)
     }
 
+    /// Look one name up in a directory. Uses the ZAP hash path (O(1) for
+    /// fat directories) rather than scanning all entries.
+    pub fn lookup(&self, dir_obj: u64, name: &str) -> Result<(u64, FileType)> {
+        let dn = self.os.read_dnode(dir_obj)?;
+        let v = zap::lookup(&self.os, &dn, name)?;
+        Ok((v & ((1 << 48) - 1), FileType::from_dirent(v)))
+    }
+
     /// Resolve a `/`-separated path from the root directory to an object.
     pub fn resolve(&self, path: &str) -> Result<(u64, FileType)> {
         let mut obj = self.root_obj;
@@ -318,13 +326,7 @@ impl<'a, V: Vdev> Zpl<'a, V> {
             if ftype != FileType::Dir {
                 return Err(ZplError::NotADirectory);
             }
-            let entry = self
-                .readdir(obj)?
-                .into_iter()
-                .find(|e| e.name == comp)
-                .ok_or(ZplError::NotFound)?;
-            obj = entry.obj;
-            ftype = entry.ftype;
+            (obj, ftype) = self.lookup(obj, comp)?;
         }
         Ok((obj, ftype))
     }

@@ -116,14 +116,12 @@ impl Filesystem for ZfsFuse {
             return reply.error(Errno::EINVAL);
         };
         let dir = self.zobj(parent.0);
-        match self.zpl.readdir(dir) {
-            Ok(entries) => match entries.into_iter().find(|e| e.name == name) {
-                Some(e) => match self.attr(e.obj) {
-                    Some(attr) => reply.entry(&TTL, &attr, Generation(0)),
-                    None => reply.error(Errno::EIO),
-                },
-                None => reply.error(Errno::ENOENT),
+        match self.zpl.lookup(dir, name) {
+            Ok((obj, _)) => match self.attr(obj) {
+                Some(attr) => reply.entry(&TTL, &attr, Generation(0)),
+                None => reply.error(Errno::EIO),
             },
+            Err(zfs_zpl::ZplError::NotFound) => reply.error(Errno::ENOENT),
             Err(_) => reply.error(Errno::EIO),
         }
     }

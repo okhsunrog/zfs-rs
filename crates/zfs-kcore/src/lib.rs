@@ -222,14 +222,11 @@ pub unsafe extern "C" fn zfsrs_lookup(
     let Ok(name) = unsafe { CStr::from_ptr(name) }.to_str() else {
         return -EINVAL;
     };
-    match fs.zpl.readdir(dir_obj) {
-        Ok(entries) => match entries.into_iter().find(|e| e.name == name) {
-            Some(e) => {
-                unsafe { *out_obj = e.obj };
-                0
-            }
-            None => -ENOENT,
-        },
+    match fs.zpl.lookup(dir_obj, name) {
+        Ok((obj, _)) => {
+            unsafe { *out_obj = obj };
+            0
+        }
         Err(e) => errno_zpl(&e),
     }
 }

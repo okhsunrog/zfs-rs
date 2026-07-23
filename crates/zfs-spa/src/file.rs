@@ -4,6 +4,11 @@
 //! describes its own top-level vdev, so the full pool is assembled by
 //! scanning the bootstrap device's directory for other members with the
 //! same `pool_guid`.
+//!
+//! This module is userspace-only (never compiled into the kernel module),
+//! so infallible allocation is fine here — the fallible-allocation
+//! discipline only matters for the in-kernel read path.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 use std::collections::BTreeMap;
 use std::fs::File;

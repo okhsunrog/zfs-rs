@@ -25,6 +25,7 @@ const EIO: c_int = 5;
 const ENOENT: c_int = 2;
 const ENOTDIR: c_int = 20;
 const EINVAL: c_int = 22;
+const EOPNOTSUPP: c_int = 95;
 
 type ReadFn = unsafe extern "C" fn(dev: *mut c_void, off: u64, buf: *mut u8, len: usize) -> c_int;
 type EmitFn = unsafe extern "C" fn(ctx: *mut c_void, name: *const u8, len: c_int, obj: u64, dtype: u8) -> c_int;
@@ -88,8 +89,8 @@ pub unsafe extern "C" fn zfsrs_mount(
 
     let vdev = KVdev { dev, read: read_fn };
 
-    // Find the best uberblock + pool name across all four labels.
-    let mut best: Option<(String, zfs_ondisk::uberblock::Uberblock)> = None;
+    // Find the best uberblock + config across all four labels.
+    let mut best: Option<(zfs_ondisk::nvlist::NvList, zfs_ondisk::uberblock::Uberblock)> = None;
     let mut buf = alloc::vec![0u8; label::LABEL_SIZE as usize];
     for (index, offset) in label::label_offsets(size).into_iter().enumerate() {
         if vdev.read(offset, &mut buf).is_err() {
@@ -100,12 +101,32 @@ pub unsafe extern "C" fn zfsrs_mount(
         };
         if let Some(slot) = parsed.best_uberblock()
             && best.as_ref().is_none_or(|(_, b)| b.txg < slot.uberblock.txg)
-            && let Some(name) = parsed.config.get_str("name")
         {
-            best = Some((String::from(name), slot.uberblock.clone()));
+            best = Some((parsed.config.clone(), slot.uberblock.clone()));
         }
     }
-    let Some((pool_name, ub)) = best else { return err(EIO) };
+    let Some((pool_config, ub)) = best else { return err(EIO) };
+    let Some(pool_name) = pool_config.get_str("name").map(String::from) else {
+        return err(EIO);
+    };
+
+    // The kernel mount has exactly one block device, so only pools whose
+    // data is fully readable from one device are supported: a single leaf
+    // top-level vdev, or a single mirror (any one child suffices).
+    use zfs_spa::config::{TopEntry, TopSpec};
+    let single_dev_ok = pool_config.get_u64("vdev_children").unwrap_or(1) == 1
+        && matches!(
+            pool_config
+                .get_list("vdev_tree")
+                .ok_or(())
+                .and_then(|t| zfs_spa::config::parse_vdev_tree(t).map_err(|_| ()))
+                .as_deref(),
+            Ok([TopEntry { spec: TopSpec::Leaf(_), .. }])
+                | Ok([TopEntry { spec: TopSpec::Mirror { .. }, .. }])
+        );
+    if !single_dev_ok {
+        return err(EOPNOTSUPP);
+    }
 
     let spa = Box::leak(Box::new(Spa::new(vdev)));
     let spa_ptr = spa as *mut Spa<KVdev>;

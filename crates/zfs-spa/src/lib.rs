@@ -2,22 +2,26 @@
 //!
 //! `no_std + alloc`. I/O goes through the [`Vdev`] trait so the backend can
 //! be a `File` (userspace tools), an in-memory image (tests), or a kernel
-//! block device (the kmod). Currently supports a single top-level vdev,
-//! first-DVA reads only; mirrors/raidz/gang blocks come later.
+//! block device (the kmod). Supports striped pools over multiple top-level
+//! vdevs, mirrors (with per-copy retry), and raidz1/2/3 (healthy-path
+//! reads; parity reconstruction not yet). Reads try every DVA copy before
+//! giving up. Gang blocks: not yet.
 
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
+pub mod config;
+
 use alloc::vec;
 use alloc::vec::Vec;
 
-use zfs_ondisk::blkptr::{BlockPtr, Bp, ChecksumType, CompressType, EmbeddedBp};
+use zfs_ondisk::blkptr::{BlockPtr, Bp, ChecksumType, CompressType, Dva, EmbeddedBp};
 use zfs_ondisk::checksum;
 
-/// Byte offset of the allocatable region on every vdev: two front labels
-/// (2 x 256 KiB) plus the 3.5 MiB boot region. DVA offsets are relative to
-/// this.
+/// Byte offset of the allocatable region on every leaf vdev: two front
+/// labels (2 x 256 KiB) plus the 3.5 MiB boot region. DVA offsets are
+/// relative to this.
 pub const VDEV_LABEL_START_SIZE: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,10 +30,12 @@ pub enum SpaError {
     Io { offset: u64, len: usize },
     /// All DVAs empty or the bp is a hole where data was required.
     NoData,
-    /// Checksum mismatch reading a block.
+    /// Every DVA copy failed checksum (or I/O).
     BadChecksum,
+    /// A DVA points at a vdev id we don't have.
+    NoSuchVdev(u32),
     /// Unsupported feature was encountered (gang block, checksum or
-    /// compression algorithm we don't implement yet).
+    /// compression algorithm we don't implement yet, unaligned raidz io).
     Unsupported(&'static str),
     /// Decompression failed or produced the wrong size.
     Decompress,
@@ -42,17 +48,137 @@ pub trait Vdev {
     fn read(&self, offset: u64, buf: &mut [u8]) -> Result<()>;
 }
 
-/// Single-vdev pool view.
+/// One top-level vdev of a pool. Mirror children may be a subset of the
+/// real children (degraded open); raidz needs all of them.
+pub enum TopVdev<V: Vdev> {
+    Leaf(V),
+    Mirror(Vec<V>),
+    Raidz { children: Vec<V>, nparity: u32, ashift: u32 },
+}
+
+impl<V: Vdev> TopVdev<V> {
+    /// How many independent full copies a read can try.
+    fn candidates(&self) -> usize {
+        match self {
+            TopVdev::Leaf(_) => 1,
+            TopVdev::Mirror(children) => children.len().max(1),
+            TopVdev::Raidz { .. } => 1,
+        }
+    }
+
+    /// Read `buf.len()` physical bytes at DVA byte offset `offset`,
+    /// using copy/candidate `cand`.
+    fn read_at(&self, offset: u64, buf: &mut [u8], cand: usize) -> Result<()> {
+        match self {
+            TopVdev::Leaf(v) => v.read(VDEV_LABEL_START_SIZE + offset, buf),
+            TopVdev::Mirror(children) => children
+                .get(cand)
+                .ok_or(SpaError::NoData)?
+                .read(VDEV_LABEL_START_SIZE + offset, buf),
+            TopVdev::Raidz { children, nparity, ashift } => {
+                raidz_read(children, *nparity as u64, *ashift, offset, buf)
+            }
+        }
+    }
+}
+
+/// Read the data sectors of one raidz block (healthy path: parity columns
+/// are skipped, not verified). Port of `vdev_raidz_map_alloc` geometry.
+fn raidz_read<V: Vdev>(
+    children: &[V],
+    nparity: u64,
+    ashift: u32,
+    offset: u64,
+    out: &mut [u8],
+) -> Result<()> {
+    let dcols = children.len() as u64;
+    let unit = 1u64 << ashift;
+    if dcols <= nparity {
+        return Err(SpaError::Unsupported("raidz with too few children"));
+    }
+    if offset % unit != 0 {
+        return Err(SpaError::Unsupported("unaligned raidz offset"));
+    }
+    // The zio layer pads sub-ashift I/O up to the vdev's alignment before
+    // the raidz map sees it (zio_vdev_io_start); do the same and hand back
+    // the prefix.
+    if (out.len() as u64) % unit != 0 {
+        let padded = (out.len() as u64).next_multiple_of(unit) as usize;
+        let mut tmp = vec![0u8; padded];
+        raidz_read(children, nparity, ashift, offset, &mut tmp)?;
+        out.copy_from_slice(&tmp[..out.len()]);
+        return Ok(());
+    }
+
+    // Geometry, names as in vdev_raidz.c.
+    let b = offset >> ashift;
+    let s = (out.len() as u64) >> ashift;
+    let f = b % dcols;
+    let o = (b / dcols) << ashift;
+    let q = s / (dcols - nparity);
+    let r = s % (dcols - nparity);
+    let bc = if r == 0 { 0 } else { r + nparity };
+    let acols = if q == 0 { bc } else { dcols };
+
+    // (child index, child offset, size) per active column.
+    let mut cols = Vec::with_capacity(acols as usize);
+    for c in 0..acols {
+        let mut col = f + c;
+        let mut coff = o;
+        if col >= dcols {
+            col -= dcols;
+            coff += unit;
+        }
+        let size = if c < bc { (q + 1) << ashift } else { q << ashift };
+        cols.push((col as usize, coff, size as usize));
+    }
+
+    // The eternal RAID-Z1 wart: parity and first data column swap places
+    // every other megabyte of the vdev offset space.
+    if nparity == 1 && cols.len() > 1 && (offset & (1 << 20)) != 0 {
+        let (d0, o0, _) = cols[0];
+        let (d1, o1, _) = cols[1];
+        cols[0].0 = d1;
+        cols[0].1 = o1;
+        cols[1].0 = d0;
+        cols[1].1 = o0;
+    }
+
+    // Logical data is the data columns (after the parity ones),
+    // concatenated in column order.
+    let mut at = 0usize;
+    for &(dev, coff, size) in cols.iter().skip(nparity as usize) {
+        if size == 0 {
+            continue;
+        }
+        let end = at + size;
+        children[dev]
+            .read(VDEV_LABEL_START_SIZE + coff, &mut out[at..end])?;
+        at = end;
+    }
+    if at != out.len() {
+        return Err(SpaError::Unsupported("raidz geometry mismatch"));
+    }
+    Ok(())
+}
+
+/// A pool: the top-level vdev list, indexed by DVA vdev id.
 pub struct Spa<V: Vdev> {
-    vdev: V,
+    tops: Vec<TopVdev<V>>,
 }
 
 impl<V: Vdev> Spa<V> {
+    /// Single-leaf pool (the common file-vdev case and the kmod's view).
     pub fn new(vdev: V) -> Self {
-        Spa { vdev }
+        Spa { tops: vec![TopVdev::Leaf(vdev)] }
     }
 
-    /// Read, verify, and decompress the block behind any bp.
+    pub fn from_tops(tops: Vec<TopVdev<V>>) -> Self {
+        Spa { tops }
+    }
+
+    /// Read, verify, and decompress the block behind any bp, trying every
+    /// DVA copy (and every mirror child) until one verifies.
     pub fn read_bp(&self, bp: &Bp) -> Result<Vec<u8>> {
         match bp {
             Bp::Hole => Err(SpaError::NoData),
@@ -62,30 +188,46 @@ impl<V: Vdev> Spa<V> {
     }
 
     fn read_normal(&self, bp: &BlockPtr) -> Result<Vec<u8>> {
-        let dva = bp.dvas.iter().flatten().next().ok_or(SpaError::NoData)?;
+        let mut last = SpaError::NoData;
+        for dva in bp.dvas.iter().flatten() {
+            match self.read_dva_verified(bp, dva) {
+                Ok(buf) => return decompress(&buf, bp.compress_type(), bp.lsize as usize),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    fn read_dva_verified(&self, bp: &BlockPtr, dva: &Dva) -> Result<Vec<u8>> {
         if dva.gang {
             return Err(SpaError::Unsupported("gang block"));
         }
-        let offset = VDEV_LABEL_START_SIZE + dva.offset;
+        let top = self
+            .tops
+            .get(dva.vdev as usize)
+            .ok_or(SpaError::NoSuchVdev(dva.vdev))?;
         let psize = bp.psize as usize;
-        let mut buf = vec![0u8; psize];
-        self.vdev
-            .read(offset, &mut buf)
-            .map_err(|_| SpaError::Io { offset, len: psize })?;
-
-        // Checksums cover the physical (compressed) bytes as written.
-        let actual = match bp.checksum_type() {
-            Some(ChecksumType::Fletcher4) => checksum::fletcher4(&buf),
-            Some(ChecksumType::Fletcher2) => checksum::fletcher2(&buf),
-            Some(ChecksumType::Sha256) => checksum::sha256(&buf),
-            Some(ChecksumType::Off) => bp.cksum,
-            _ => return Err(SpaError::Unsupported("checksum algorithm")),
-        };
-        if actual != bp.cksum {
-            return Err(SpaError::BadChecksum);
+        let mut last = SpaError::BadChecksum;
+        for cand in 0..top.candidates() {
+            let mut buf = vec![0u8; psize];
+            if let Err(e) = top.read_at(dva.offset, &mut buf, cand) {
+                last = e;
+                continue;
+            }
+            // Checksums cover the physical (compressed) bytes as written.
+            let actual = match bp.checksum_type() {
+                Some(ChecksumType::Fletcher4) => checksum::fletcher4(&buf),
+                Some(ChecksumType::Fletcher2) => checksum::fletcher2(&buf),
+                Some(ChecksumType::Sha256) => checksum::sha256(&buf),
+                Some(ChecksumType::Off) => bp.cksum,
+                _ => return Err(SpaError::Unsupported("checksum algorithm")),
+            };
+            if actual == bp.cksum {
+                return Ok(buf);
+            }
+            last = SpaError::BadChecksum;
         }
-
-        decompress(&buf, bp.compress_type(), bp.lsize as usize)
+        Err(last)
     }
 }
 

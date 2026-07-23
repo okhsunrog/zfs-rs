@@ -14,7 +14,8 @@ use zfs_ondisk::blkptr::Bp;
 use zfs_ondisk::label::{self, CksumStatus, Label};
 use zfs_ondisk::nvlist::{NvList, NvValue};
 use zfs_ondisk::uberblock::Uberblock;
-use zfs_spa::{Spa, SpaError, Vdev};
+use zfs_spa::config::{LeafSpec, TopSpec};
+use zfs_spa::{Spa, SpaError, TopVdev, Vdev, config};
 
 #[derive(Parser)]
 #[command(name = "zfs-inspect", about = "Inspect ZFS on-disk structures")]
@@ -65,10 +66,8 @@ fn with_zpl(
     dataset: &str,
     f: impl FnOnce(&Zpl<'_, FileVdev>) -> Result<()>,
 ) -> Result<()> {
-    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let (config, ub) = best_uberblock(&mut file)?;
+    let (config, ub, spa) = open_spa(path)?;
     let pool_name = config.get_str("name").context("pool config has no name")?;
-    let spa = Spa::new(FileVdev(file));
     let mos = Objset::open(&spa, &ub.rootbp)
         .map_err(|e| anyhow::anyhow!("opening MOS: {e:?}"))?;
     let all = dsl::list_datasets(&mos, pool_name)
@@ -174,13 +173,94 @@ fn best_uberblock(file: &mut File) -> Result<(NvList, Uberblock)> {
     best.context("no checksum-valid uberblock found in any label")
 }
 
-fn datasets(path: &PathBuf) -> Result<()> {
+/// Open every device of the pool. A label only describes the top-level
+/// vdev its device belongs to, so sibling devices are discovered by
+/// scanning the bootstrap file's directory for labels with the same
+/// pool_guid (a small `zpool import`). Mirrors tolerate missing children;
+/// leaves and raidz require all devices present.
+fn open_spa(path: &PathBuf) -> Result<(NvList, Uberblock, Spa<FileVdev>)> {
+    use std::collections::BTreeMap;
+
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let (config, ub) = best_uberblock(&mut file)?;
+    let (pool_config, ub) = best_uberblock(&mut file)?;
+    let pool_guid = pool_config.get_u64("pool_guid").context("config has no pool_guid")?;
+    let vdev_children = pool_config.get_u64("vdev_children").unwrap_or(1);
+
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let mut tops_by_id: BTreeMap<u64, TopSpec> = BTreeMap::new();
+    let mut leaf_paths: BTreeMap<u64, PathBuf> = BTreeMap::new();
+    for entry in std::fs::read_dir(&dir).with_context(|| format!("scan {}", dir.display()))? {
+        let p = entry?.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Ok(mut f) = File::open(&p) else { continue };
+        let Ok((cfg, _)) = best_uberblock(&mut f) else { continue };
+        if cfg.get_u64("pool_guid") != Some(pool_guid) {
+            continue;
+        }
+        // Top-level "guid" in a label config is this device's leaf guid.
+        if let Some(g) = cfg.get_u64("guid") {
+            leaf_paths.insert(g, p.clone());
+        }
+        if let Some(tree) = cfg.get_list("vdev_tree")
+            && let Ok(entries) = config::parse_vdev_tree(tree)
+        {
+            for e in entries {
+                tops_by_id.entry(e.id).or_insert(e.spec);
+            }
+        }
+    }
+
+    let open_leaf = |l: &LeafSpec| -> Result<FileVdev> {
+        let p = leaf_paths
+            .get(&l.guid)
+            .cloned()
+            .or_else(|| l.path.as_ref().map(PathBuf::from))
+            .with_context(|| format!("no device found for leaf guid {:#x}", l.guid))?;
+        Ok(FileVdev(File::open(&p).with_context(|| format!("open {}", p.display()))?))
+    };
+
+    let mut tops = Vec::new();
+    for id in 0..vdev_children {
+        let spec = tops_by_id.get(&id).with_context(|| {
+            format!("top-level vdev {id} not found among devices in {}", dir.display())
+        })?;
+        tops.push(match spec {
+            TopSpec::Leaf(l) => TopVdev::Leaf(open_leaf(l)?),
+            TopSpec::Mirror { children } => {
+                let avail: Vec<_> =
+                    children.iter().filter_map(|l| open_leaf(l).ok()).collect();
+                if avail.is_empty() {
+                    bail!("no mirror children could be opened");
+                }
+                if avail.len() < children.len() {
+                    eprintln!(
+                        "note: mirror degraded, {}/{} children opened",
+                        avail.len(),
+                        children.len()
+                    );
+                }
+                TopVdev::Mirror(avail)
+            }
+            TopSpec::Raidz { children, nparity, ashift } => TopVdev::Raidz {
+                children: children.iter().map(open_leaf).collect::<Result<Vec<_>>>()?,
+                nparity: *nparity,
+                ashift: *ashift,
+            },
+        });
+    }
+    Ok((pool_config, ub, Spa::from_tops(tops)))
+}
+
+fn datasets(path: &PathBuf) -> Result<()> {
+    let (config, ub, spa) = open_spa(path)?;
     let pool_name = config.get_str("name").context("pool config has no name")?;
     println!("pool '{pool_name}' txg {} (uberblock timestamp {})", ub.txg, ub.timestamp);
 
-    let spa = Spa::new(FileVdev(file));
     let mos = Objset::open(&spa, &ub.rootbp)
         .map_err(|e| anyhow::anyhow!("opening MOS: {e:?}"))?;
     println!("MOS os_type {} meta-dnode levels {}", mos.os_type, mos.meta_dnode.nlevels);

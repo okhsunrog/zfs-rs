@@ -7,6 +7,7 @@
  */
 
 #include <linux/blkdev.h>
+#include <linux/delayed_call.h>
 #include <linux/fs.h>
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
@@ -48,6 +49,8 @@ int zfsrs_readdir(const struct zfsrs_fs *fs, u64 dir, void *ctx,
 			      u8 dtype));
 s64 zfsrs_read(const struct zfsrs_fs *fs, u64 obj, u64 off, u8 *buf,
 	       unsigned long len);
+s64 zfsrs_readlink(const struct zfsrs_fs *fs, u64 obj, u8 *buf,
+		   unsigned long len);
 
 /* Called from Rust module init/exit. */
 int zfs_rs_shim_register(void);
@@ -99,6 +102,36 @@ static int zfs_rs_dev_read(void *dev, u64 off, u8 *buf, unsigned long len)
 	return ret == len ? 0 : -EIO;
 }
 
+/* ---------------- symlinks ---------------- */
+
+static const char *zfs_rs_get_link(struct dentry *dentry, struct inode *inode,
+				   struct delayed_call *done)
+{
+	char *target;
+	s64 n;
+
+	if (!dentry)
+		return ERR_PTR(-ECHILD); /* no RCU-mode lookup (we may sleep) */
+
+	target = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!target)
+		return ERR_PTR(-ENOMEM);
+
+	n = zfsrs_readlink(sb_fs(inode->i_sb), inode->i_ino, target,
+			   PAGE_SIZE - 1);
+	if (n < 0) {
+		kfree(target);
+		return ERR_PTR(n);
+	}
+	target[n] = '\0';
+	set_delayed_call(done, kfree_link, target);
+	return target;
+}
+
+static const struct inode_operations zfs_rs_symlink_iops = {
+	.get_link = zfs_rs_get_link,
+};
+
 /* ---------------- inodes ---------------- */
 
 static const struct inode_operations zfs_rs_dir_iops;
@@ -140,8 +173,11 @@ static struct inode *zfs_rs_iget(struct super_block *sb, u64 obj)
 	case S_IFREG:
 		inode->i_fop = &zfs_rs_file_fops;
 		break;
+	case S_IFLNK:
+		inode->i_op = &zfs_rs_symlink_iops;
+		break;
 	default:
-		/* symlinks/devices come later; show them as empty nodes */
+		/* device/fifo/socket nodes: metadata only for now */
 		break;
 	}
 

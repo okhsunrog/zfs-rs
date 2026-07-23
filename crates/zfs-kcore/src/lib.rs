@@ -275,6 +275,30 @@ pub unsafe extern "C" fn zfsrs_read(
     }
 }
 
+/// Read a symlink's target into `buf` (not NUL-terminated). Returns the
+/// byte length, or a negative errno. `EOVERFLOW` if the target is longer
+/// than `len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zfsrs_readlink(
+    fs: *const ZfsrsFs,
+    obj: u64,
+    buf: *mut u8,
+    len: usize,
+) -> i64 {
+    const EOVERFLOW: c_int = 75;
+    let fs = unsafe { &*fs };
+    match fs.zpl.readlink(obj) {
+        Ok(target) => {
+            if target.len() > len {
+                return -EOVERFLOW as i64;
+            }
+            unsafe { core::ptr::copy_nonoverlapping(target.as_ptr(), buf, target.len()) };
+            target.len() as i64
+        }
+        Err(e) => errno_zpl(&e) as i64,
+    }
+}
+
 /// Kept for the shim's early-loading sanity print.
 #[unsafe(no_mangle)]
 pub extern "C" fn zfsrs_core_version() -> c_int {

@@ -87,8 +87,18 @@ impl<V: Vdev> TopVdev<V> {
     }
 }
 
-/// Read the data sectors of one raidz block (healthy path: parity columns
-/// are skipped, not verified). Port of `vdev_raidz_map_alloc` geometry.
+/// One column of a raidz row: which child, where on it, and how big.
+struct RaidzCol {
+    dev: usize,
+    coff: u64,
+    size: usize,
+}
+
+/// Read the data sectors of one raidz block. Port of `vdev_raidz_map_alloc`
+/// geometry. When a single data column is missing/unreadable it is
+/// reconstructed from the P parity column (XOR); this covers a one-disk
+/// degraded read for raidz1/2/3. Two or more failures (needing the GF(2^8)
+/// Q/R solver) are not yet handled.
 fn raidz_read<V: Vdev>(
     children: &[V],
     nparity: u64,
@@ -125,8 +135,7 @@ fn raidz_read<V: Vdev>(
     let bc = if r == 0 { 0 } else { r + nparity };
     let acols = if q == 0 { bc } else { dcols };
 
-    // (child index, child offset, size) per active column.
-    let mut cols = Vec::with_capacity(acols as usize);
+    let mut cols: Vec<RaidzCol> = Vec::with_capacity(acols as usize);
     for c in 0..acols {
         let mut col = f + c;
         let mut coff = o;
@@ -135,35 +144,79 @@ fn raidz_read<V: Vdev>(
             coff += unit;
         }
         let size = if c < bc { (q + 1) << ashift } else { q << ashift };
-        cols.push((col as usize, coff, size as usize));
+        cols.push(RaidzCol { dev: col as usize, coff, size: size as usize });
     }
 
     // The eternal RAID-Z1 wart: parity and first data column swap places
     // every other megabyte of the vdev offset space.
     if nparity == 1 && cols.len() > 1 && (offset & (1 << 20)) != 0 {
-        let (d0, o0, _) = cols[0];
-        let (d1, o1, _) = cols[1];
-        cols[0].0 = d1;
-        cols[0].1 = o1;
-        cols[1].0 = d0;
-        cols[1].1 = o0;
+        let (d0, o0) = (cols[0].dev, cols[0].coff);
+        cols[0].dev = cols[1].dev;
+        cols[0].coff = cols[1].coff;
+        cols[1].dev = d0;
+        cols[1].coff = o0;
     }
 
-    // Logical data is the data columns (after the parity ones),
-    // concatenated in column order.
-    let mut at = 0usize;
-    for &(dev, coff, size) in cols.iter().skip(nparity as usize) {
-        if size == 0 {
-            continue;
+    let np = nparity as usize;
+    // Read every data column; remember which ones failed.
+    let mut data: Vec<Option<Vec<u8>>> = Vec::with_capacity(cols.len() - np);
+    let mut missing = Vec::new();
+    for (i, col) in cols[np..].iter().enumerate() {
+        let mut buf = vec![0u8; col.size];
+        match children[col.dev].read(VDEV_LABEL_START_SIZE + col.coff, &mut buf) {
+            Ok(()) => data.push(Some(buf)),
+            Err(_) => {
+                missing.push(i);
+                data.push(None);
+            }
         }
-        let end = at + size;
-        children[dev]
-            .read(VDEV_LABEL_START_SIZE + coff, &mut out[at..end])?;
-        at = end;
+    }
+
+    match missing.as_slice() {
+        [] => {}
+        &[m] => reconstruct_p(children, &cols, np, m, &mut data)?,
+        _ => return Err(SpaError::Unsupported("raidz: >1 failed column")),
+    }
+
+    let mut at = 0usize;
+    for col in data {
+        let col = col.ok_or(SpaError::BadChecksum)?;
+        out[at..at + col.len()].copy_from_slice(&col);
+        at += col.len();
     }
     if at != out.len() {
         return Err(SpaError::Unsupported("raidz geometry mismatch"));
     }
+    Ok(())
+}
+
+/// Reconstruct data column `m` from the P parity column: P is the XOR of
+/// all data columns, so `data[m] = P XOR (other data columns)`. P is
+/// column 0 and is at least as long as any data column.
+fn reconstruct_p<V: Vdev>(
+    children: &[V],
+    cols: &[RaidzCol],
+    np: usize,
+    m: usize,
+    data: &mut [Option<Vec<u8>>],
+) -> Result<()> {
+    let p = &cols[0];
+    let mut recon = vec![0u8; p.size];
+    children[p.dev]
+        .read(VDEV_LABEL_START_SIZE + p.coff, &mut recon)
+        .map_err(|_| SpaError::BadChecksum)?;
+    for (i, col) in data.iter().enumerate() {
+        if i == m {
+            continue;
+        }
+        let col = col.as_ref().ok_or(SpaError::BadChecksum)?;
+        for (r, &c) in recon.iter_mut().zip(col.iter()) {
+            *r ^= c;
+        }
+    }
+    // The reconstructed column keeps its own (possibly shorter) length.
+    recon.truncate(cols[np + m].size);
+    data[m] = Some(recon);
     Ok(())
 }
 

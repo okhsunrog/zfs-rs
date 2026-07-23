@@ -197,16 +197,43 @@ fn cat(path: &PathBuf, dataset: &str, file: &str) -> Result<()> {
     })
 }
 
-/// A plain file (or block device) as a leaf vdev.
-struct FileVdev(File);
+/// A plain file (or block device) as a leaf vdev. `faulted` simulates a
+/// dead device (every read fails) for testing degraded reads.
+struct FileVdev {
+    file: File,
+    faulted: bool,
+}
+
+impl FileVdev {
+    fn open(path: &std::path::Path) -> Result<FileVdev> {
+        Ok(FileVdev { file: File::open(path)?, faulted: false })
+    }
+}
 
 impl Vdev for FileVdev {
     fn read(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), SpaError> {
         use std::os::unix::fs::FileExt;
-        self.0
+        if self.faulted {
+            return Err(SpaError::Io { offset, len: buf.len() });
+        }
+        self.file
             .read_exact_at(buf, offset)
             .map_err(|_| SpaError::Io { offset, len: buf.len() })
     }
+}
+
+/// Guids of devices to simulate as faulted, from the `ZFSRS_FAULT_GUID`
+/// env var (comma-separated hex). Exercises raidz/mirror degraded reads.
+fn fault_guids() -> Vec<u64> {
+    std::env::var("ZFSRS_FAULT_GUID")
+        .ok()
+        .into_iter()
+        .flat_map(|s| {
+            s.split(',')
+                .filter_map(|g| u64::from_str_radix(g.trim().trim_start_matches("0x"), 16).ok())
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// Best checksum-valid uberblock across all labels, plus the pool config.
@@ -273,13 +300,19 @@ fn open_spa(path: &PathBuf) -> Result<(NvList, Uberblock, Spa<FileVdev>)> {
         }
     }
 
+    let faults = fault_guids();
     let open_leaf = |l: &LeafSpec| -> Result<FileVdev> {
         let p = leaf_paths
             .get(&l.guid)
             .cloned()
             .or_else(|| l.path.as_ref().map(PathBuf::from))
             .with_context(|| format!("no device found for leaf guid {:#x}", l.guid))?;
-        Ok(FileVdev(File::open(&p).with_context(|| format!("open {}", p.display()))?))
+        let mut v = FileVdev::open(&p).with_context(|| format!("open {}", p.display()))?;
+        if faults.contains(&l.guid) {
+            eprintln!("note: simulating faulted device guid {:#x}", l.guid);
+            v.faulted = true;
+        }
+        Ok(v)
     };
 
     let mut tops = Vec::new();

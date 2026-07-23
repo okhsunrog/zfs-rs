@@ -69,7 +69,11 @@ so the kernel build can use kernel mutexes.
    zle/off), holes; parsers fuzzed with cargo-fuzz, one dnode OOB fixed.
    Deferred: raidz 2+ column reconstruction (GF(2^8) Q/R), dynamic gang
    headers, checksum-driven silent-corruption reconstruction.
-5. **M5 — FUSE mount** (optional but cheap once M3 works).
+5. **M5 — FUSE mount** ✅ (2026-07-23): `zfs-fuse <device> <mountpoint>
+   [--dataset X]` mounts read-only via `fuser`; same core crates as the
+   kmod, no QEMU. Verified with real ls/cat/md5 over the kernel VFS
+   (zstd dataset, nested dirs, 2MB file). Shared file-backed pool opener
+   now lives in `zfs-spa::file` (std feature), used by inspect and fuse.
 6. **M6 — kmod** ✅ (2026-07-22): QEMU + Rust kernel, `zfs_rs.ko` read-only mount
    of a real OpenZFS pool (single file vdev; dataset= mount option, dirs,
    stat, file reads md5-verified in-guest).

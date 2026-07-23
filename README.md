@@ -16,6 +16,12 @@ fletcher checksums, `zfs-inspect` CLI (a baby `zdb`).
 
 ```
 cargo run -p zfs-inspect -- labels /path/to/vdev-file
+cargo run -p zfs-inspect -- datasets /path/to/vdev-file
+cargo run -p zfs-inspect -- ls /path/to/vdev-file <dataset> [dir]
+cargo run -p zfs-inspect -- cat /path/to/vdev-file <dataset> <file>
+
+# Mount read-only in userspace (no kernel module needed):
+cargo run -p zfs-fuse -- /path/to/vdev-file /mnt --dataset <name>
 ```
 
 The `kmod/` mixed C+Rust module (rust_binder pattern, see

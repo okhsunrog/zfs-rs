@@ -10,3 +10,8 @@ lz4_flex = { version = "0.14.0", default-features = false, features = ["alloc", 
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 ruzstd = { version = "0.8.3", default-features = false }
 zfs-ondisk = { version = "0.1.0", path = "../zfs-ondisk" }
+
+[features]
+default = []
+# Enables the std-only file-backed pool opener (crate::file).
+std = []

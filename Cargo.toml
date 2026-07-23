@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/zfs-ondisk", "crates/zfs-inspect", "crates/zfs-spa", "crates/zfs-dmu", "crates/zfs-zpl", "crates/zfs-kcore"]
+members = ["crates/zfs-ondisk", "crates/zfs-inspect", "crates/zfs-spa", "crates/zfs-dmu", "crates/zfs-zpl", "crates/zfs-kcore", "crates/zfs-fuse"]
 exclude = ["fuzz"]
 # zfs-kcore only makes sense against the kernel target (panic=abort,
 # custom allocator); it is built by kmod/Makefile, not by plain builds.

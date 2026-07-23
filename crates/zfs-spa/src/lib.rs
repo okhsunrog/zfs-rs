@@ -7,11 +7,13 @@
 //! reads; parity reconstruction not yet). Reads try every DVA copy before
 //! giving up. Gang blocks: not yet.
 
-#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(any(test, feature = "std")), no_std)]
 
 extern crate alloc;
 
 pub mod config;
+#[cfg(feature = "std")]
+pub mod file;
 
 use alloc::vec;
 use alloc::vec::Vec;

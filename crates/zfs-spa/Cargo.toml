@@ -7,4 +7,6 @@ repository.workspace = true
 
 [dependencies]
 lz4_flex = { version = "0.14.0", default-features = false, features = ["alloc", "safe-decode"] }
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+ruzstd = { version = "0.8.3", default-features = false }
 zfs-ondisk = { version = "0.1.0", path = "../zfs-ondisk" }

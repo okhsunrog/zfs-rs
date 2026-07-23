@@ -132,9 +132,9 @@ impl<'a, V: Vdev> Objset<'a, V> {
         })
     }
 
-    /// Read logical block `blkid` of an object, descending its indirect
-    /// tree. Holes read back as zeros.
-    pub fn read_block(&self, dn: &DnodePhys, blkid: u64) -> Result<Vec<u8>> {
+    /// Resolve the level-0 bp of logical block `blkid`, descending the
+    /// indirect tree.
+    pub fn block_bp(&self, dn: &DnodePhys, blkid: u64) -> Result<Bp> {
         if dn.nlevels == 0 {
             return Err(DmuError::Corrupt("dnode with zero levels"));
         }
@@ -148,7 +148,7 @@ impl<'a, V: Vdev> Objset<'a, V> {
         let mut bp = dn.blkptrs[top_idx].clone();
         for level in (1..dn.nlevels as u64).rev() {
             if matches!(bp, Bp::Hole) {
-                return Ok(vec![0u8; dn.datablksz()]);
+                return Ok(Bp::Hole);
             }
             let ind = self.spa.read_bp(&bp)?;
             let idx = ((blkid >> (epbs * (level - 1))) & ((1 << epbs) - 1)) as usize;
@@ -156,10 +156,15 @@ impl<'a, V: Vdev> Objset<'a, V> {
                 "indirect block too short",
             ))?)?;
         }
-        if matches!(bp, Bp::Hole) {
-            return Ok(vec![0u8; dn.datablksz()]);
+        Ok(bp)
+    }
+
+    /// Read logical block `blkid` of an object. Holes read back as zeros.
+    pub fn read_block(&self, dn: &DnodePhys, blkid: u64) -> Result<Vec<u8>> {
+        match self.block_bp(dn, blkid)? {
+            Bp::Hole => Ok(vec![0u8; dn.datablksz()]),
+            bp => Ok(self.spa.read_bp(&bp)?),
         }
-        Ok(self.spa.read_bp(&bp)?)
     }
 
     /// Read object `obj`'s dnode out of this object set's dnode array.

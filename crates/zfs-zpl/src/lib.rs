@@ -306,6 +306,11 @@ impl<'a, V: Vdev> Zpl<'a, V> {
         Ok((obj, ftype))
     }
 
+    /// The underlying objset plus an object's dnode (inspection tools).
+    pub fn object(&self, obj: u64) -> Result<(&Objset<'a, V>, zfs_dmu::DnodePhys)> {
+        Ok((&self.os, self.os.read_dnode(obj)?))
+    }
+
     /// Read part of a regular file into `buf`, returning bytes read
     /// (0 at/past EOF). Short reads only happen at EOF.
     pub fn read_at(&self, obj: u64, off: u64, buf: &mut [u8]) -> Result<usize> {

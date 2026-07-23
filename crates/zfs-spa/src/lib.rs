@@ -262,6 +262,115 @@ fn decompress(
             }
             Ok(out)
         }
+        Some(CompressType::Zstd) => {
+            // zfs_zstdhdr_t: u32 BE compressed length, u32 BE
+            // version/level, then a *magicless* zstd frame (ZFS strips the
+            // 4-byte magic; reconstruct a standard frame for the decoder).
+            if data.len() < 8 {
+                return Err(SpaError::Decompress);
+            }
+            let clen = u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize;
+            let body = data.get(8..8 + clen).ok_or(SpaError::Decompress)?;
+            let mut frame = Vec::with_capacity(4 + body.len());
+            frame.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+            frame.extend_from_slice(body);
+            let mut out = vec![0u8; lsize];
+            let n = ruzstd::decoding::FrameDecoder::new()
+                .decode_all(&frame, &mut out)
+                .map_err(|_| SpaError::Decompress)?;
+            if n != lsize {
+                return Err(SpaError::Decompress);
+            }
+            Ok(out)
+        }
+        Some(
+            CompressType::Gzip1
+            | CompressType::Gzip2
+            | CompressType::Gzip3
+            | CompressType::Gzip4
+            | CompressType::Gzip5
+            | CompressType::Gzip6
+            | CompressType::Gzip7
+            | CompressType::Gzip8
+            | CompressType::Gzip9,
+        ) => {
+            // ZFS "gzip" is a plain zlib stream.
+            let out = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, lsize)
+                .map_err(|_| SpaError::Decompress)?;
+            if out.len() != lsize {
+                return Err(SpaError::Decompress);
+            }
+            Ok(out)
+        }
+        Some(CompressType::Lzjb) => lzjb_decompress(data, lsize),
+        Some(CompressType::Zle) => zle_decompress(data, lsize),
         _ => Err(SpaError::Unsupported("compression algorithm")),
     }
+}
+
+/// Port of `zfs_lzjb_decompress_buf`.
+fn lzjb_decompress(src: &[u8], lsize: usize) -> Result<Vec<u8>> {
+    const MATCH_BITS: u32 = 6;
+    const MATCH_MIN: usize = 3;
+    const OFFSET_MASK: usize = (1 << (16 - MATCH_BITS)) - 1;
+
+    let mut dst = Vec::with_capacity(lsize);
+    let mut s = 0usize;
+    let mut copymap = 0u8;
+    let mut copymask = 1u16 << 7;
+    while dst.len() < lsize {
+        copymask <<= 1;
+        if copymask == 1 << 8 {
+            copymask = 1;
+            copymap = *src.get(s).ok_or(SpaError::Decompress)?;
+            s += 1;
+        }
+        if copymap & copymask as u8 != 0 {
+            let b0 = *src.get(s).ok_or(SpaError::Decompress)? as usize;
+            let b1 = *src.get(s + 1).ok_or(SpaError::Decompress)? as usize;
+            s += 2;
+            let mut mlen = (b0 >> (8 - MATCH_BITS as usize)) + MATCH_MIN;
+            let offset = ((b0 << 8) | b1) & OFFSET_MASK;
+            let mut cpy = dst.len().checked_sub(offset).ok_or(SpaError::Decompress)?;
+            while mlen > 0 && dst.len() < lsize {
+                let byte = dst[cpy];
+                dst.push(byte);
+                cpy += 1;
+                mlen -= 1;
+            }
+        } else {
+            dst.push(*src.get(s).ok_or(SpaError::Decompress)?);
+            s += 1;
+        }
+    }
+    Ok(dst)
+}
+
+/// Port of `zfs_zle_decompress_buf` (ZFS uses level 64).
+fn zle_decompress(src: &[u8], lsize: usize) -> Result<Vec<u8>> {
+    const N: usize = 64;
+    let mut dst = Vec::with_capacity(lsize);
+    let mut s = 0usize;
+    while s < src.len() && dst.len() < lsize {
+        let len = 1 + src[s] as usize;
+        s += 1;
+        if len <= N {
+            let lit = src.get(s..s + len).ok_or(SpaError::Decompress)?;
+            if dst.len() + len > lsize {
+                return Err(SpaError::Decompress);
+            }
+            dst.extend_from_slice(lit);
+            s += len;
+        } else {
+            let zeros = len - N;
+            if dst.len() + zeros > lsize {
+                return Err(SpaError::Decompress);
+            }
+            dst.resize(dst.len() + zeros, 0);
+        }
+    }
+    if dst.len() != lsize {
+        return Err(SpaError::Decompress);
+    }
+    Ok(dst)
 }

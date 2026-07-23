@@ -49,6 +49,15 @@ enum Command {
         dataset: String,
         file: String,
     },
+    /// Show a file's level-0 block pointers (like `zdb -ddddd`).
+    Blocks {
+        path: PathBuf,
+        dataset: String,
+        file: String,
+        /// Dump this block's raw physical bytes (embedded payload) to stdout.
+        #[arg(long)]
+        dump: Option<u64>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -57,7 +66,56 @@ fn main() -> Result<()> {
         Command::Datasets { path } => datasets(&path),
         Command::Ls { path, dataset, dir } => ls(&path, &dataset, &dir),
         Command::Cat { path, dataset, file } => cat(&path, &dataset, &file),
+        Command::Blocks { path, dataset, file, dump } => blocks(&path, &dataset, &file, dump),
     }
+}
+
+fn blocks(path: &PathBuf, dataset: &str, file: &str, dump: Option<u64>) -> Result<()> {
+    with_zpl(path, dataset, |zpl| {
+        let (obj, _) = zpl
+            .resolve(file)
+            .map_err(|e| anyhow::anyhow!("resolving '{file}': {e:?}"))?;
+        let (os, dn) = zpl
+            .object(obj)
+            .map_err(|e| anyhow::anyhow!("reading dnode: {e:?}"))?;
+        if let Some(blkid) = dump {
+            let bp = os.block_bp(&dn, blkid).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let raw = match &bp {
+                Bp::Embedded(e) => e.payload[..e.psize as usize].to_vec(),
+                _ => bail!("--dump currently supports embedded blocks only"),
+            };
+            use std::io::Write;
+            std::io::stdout().lock().write_all(&raw)?;
+            return Ok(());
+        }
+        println!(
+            "obj {obj}: levels {} datablksz {:#x} maxblkid {}",
+            dn.nlevels,
+            dn.datablksz(),
+            dn.maxblkid
+        );
+        for blkid in 0..=dn.maxblkid {
+            match os.block_bp(&dn, blkid) {
+                Ok(Bp::Hole) => println!("  L0[{blkid}] HOLE"),
+                Ok(Bp::Embedded(e)) => println!(
+                    "  L0[{blkid}] EMBEDDED lsize {:#x} psize {:#x} comp {:?}",
+                    e.lsize,
+                    e.psize,
+                    e.compress_type()
+                ),
+                Ok(Bp::Normal(bp)) => println!(
+                    "  L0[{blkid}] lsize {:#x} psize {:#x} comp {:?} cksum {:?} dva0 {:?}",
+                    bp.lsize,
+                    bp.psize,
+                    bp.compress_type(),
+                    bp.checksum_type(),
+                    bp.dvas[0]
+                ),
+                Err(e) => println!("  L0[{blkid}] error: {e:?}"),
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Open a dataset by name and hand a mounted `Zpl` view to `f`.

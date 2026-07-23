@@ -7,6 +7,7 @@
 //! reads; parity reconstruction not yet). Reads try every DVA copy before
 //! giving up. Gang blocks: not yet.
 
+#![deny(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 
 extern crate alloc;
@@ -121,13 +122,13 @@ fn raidz_read<V: Vdev>(
     if dcols <= nparity {
         return Err(SpaError::Unsupported("raidz with too few children"));
     }
-    if offset % unit != 0 {
+    if !offset.is_multiple_of(unit) {
         return Err(SpaError::Unsupported("unaligned raidz offset"));
     }
     // The zio layer pads sub-ashift I/O up to the vdev's alignment before
     // the raidz map sees it (zio_vdev_io_start); do the same and hand back
     // the prefix.
-    if (out.len() as u64) % unit != 0 {
+    if !(out.len() as u64).is_multiple_of(unit) {
         let padded = (out.len() as u64).next_multiple_of(unit) as usize;
         let mut tmp = try_vec![0u8; padded]?;
         raidz_read(children, nparity, ashift, offset, &mut tmp)?;
@@ -421,6 +422,11 @@ fn decompress(
 }
 
 /// Port of `zfs_lzjb_decompress_buf`.
+//
+// `dst` is pre-reserved to `lsize` and every write is guarded by
+// `dst.len() < lsize`, so the pushes below never reallocate and cannot
+// abort — hence the allow of the otherwise-infallible Vec::push.
+#[allow(clippy::disallowed_methods)]
 fn lzjb_decompress(src: &[u8], lsize: usize) -> Result<Vec<u8>> {
     const MATCH_BITS: u32 = 6;
     const MATCH_MIN: usize = 3;
@@ -459,6 +465,10 @@ fn lzjb_decompress(src: &[u8], lsize: usize) -> Result<Vec<u8>> {
 }
 
 /// Port of `zfs_zle_decompress_buf` (ZFS uses level 64).
+//
+// As in `lzjb_decompress`, `dst` is pre-reserved to `lsize` and every
+// write is bounds-checked against it, so these never reallocate.
+#[allow(clippy::disallowed_methods)]
 fn zle_decompress(src: &[u8], lsize: usize) -> Result<Vec<u8>> {
     const N: usize = 64;
     let mut dst = Vec::try_with_cap(lsize)?;

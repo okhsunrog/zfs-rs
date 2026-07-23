@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 //! Fallible allocation for the zfs-rs core crates.
 //!
 //! The core crates must run in two worlds: userspace (tests, CLI, FUSE) and
@@ -239,10 +240,12 @@ impl<K: Ord, V> SortedMap<K, V> {
 macro_rules! try_vec {
     ($elem:expr; $n:expr) => {{
         let n = $n;
+        // Uses the fallible try_resize so call sites (which deny the
+        // infallible Vec::resize) stay clean.
         let mut v = ::core::result::Result::and_then(
             <$crate::Vec<_> as $crate::TryVec<_>>::try_with_cap(n),
             |mut v| {
-                v.resize(n, $elem);
+                <$crate::Vec<_> as $crate::TryVec<_>>::try_resize(&mut v, n, $elem)?;
                 ::core::result::Result::Ok(v)
             },
         );

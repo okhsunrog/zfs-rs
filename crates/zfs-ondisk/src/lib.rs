@@ -5,6 +5,7 @@
 //! structures at the parse boundary; nothing in this crate holds platform or
 //! kernel state.
 
+#![deny(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;

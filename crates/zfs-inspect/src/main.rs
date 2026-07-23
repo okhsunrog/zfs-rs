@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 //! zfs-inspect: a baby `zdb` for zfs-rs — dumps on-disk structures from
 //! vdev files. Doubles as the integration harness that validates zfs-ondisk
 //! against pools written by real OpenZFS.

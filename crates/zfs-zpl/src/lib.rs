@@ -4,6 +4,7 @@
 //! lives in dnode bonus buffers as SA (system attribute) bundles, file
 //! content is the object's data blocks. `no_std + alloc`; read-only.
 
+#![deny(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;

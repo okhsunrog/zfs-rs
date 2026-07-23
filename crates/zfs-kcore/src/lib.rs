@@ -6,6 +6,7 @@
 //! VFS shim calls; memory and panics are routed back to the shim through
 //! `kalloc`. All functions are process-context and may sleep.
 
+#![deny(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![no_std]
 
 extern crate alloc;

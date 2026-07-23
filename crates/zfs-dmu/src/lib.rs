@@ -5,6 +5,7 @@
 //! objects through their indirect trees, look names up in (micro) ZAPs, and
 //! walk the DSL directory tree to enumerate datasets.
 
+#![deny(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
@@ -411,6 +412,9 @@ pub mod zap {
     }
 
     /// Read `len` bytes from a chain of ARRAY chunks.
+    // `bytes` is pre-reserved to `len` and the loop stops at `len`, so the
+    // extend below stays within capacity and never reallocates.
+    #[allow(clippy::disallowed_methods)]
     fn read_array(chunks: &Chunks<'_>, first: u16, len: usize) -> Result<Vec<u8>> {
         let mut bytes = Vec::try_with_cap(len)?;
         let mut next = first;
@@ -701,7 +705,7 @@ pub mod dsl {
             out.try_push((name, DslDataset::parse(&dn.bonus)?))?;
         }
         // sort_unstable avoids the temp-buffer allocation of stable sort.
-        out.sort_unstable_by(|a, b| a.1.creation_txg.cmp(&b.1.creation_txg));
+        out.sort_unstable_by_key(|(_, ds)| ds.creation_txg);
         Ok(out)
     }
 

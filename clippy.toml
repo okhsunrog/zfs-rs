@@ -1,0 +1,21 @@
+# Enforce fallible allocation in the crates that run in the kernel.
+#
+# The core crates (zfs-ondisk/spa/dmu/zpl/kcore) deny clippy::disallowed_methods
+# and clippy::disallowed_macros (see their lib.rs); userspace binaries and
+# zfs-alloc itself allow them. Anything here that must be used inside a
+# reserved capacity gets a local #[allow] with a comment.
+
+disallowed-methods = [
+    { path = "alloc::vec::Vec::push", reason = "use zfs_alloc::TryVec::try_push" },
+    { path = "alloc::vec::Vec::with_capacity", reason = "use zfs_alloc::TryVec::try_with_cap" },
+    { path = "alloc::vec::Vec::reserve", reason = "use Vec::try_reserve" },
+    { path = "alloc::vec::Vec::extend_from_slice", reason = "use zfs_alloc::TryVec::try_extend_from_slice" },
+    { path = "alloc::vec::Vec::resize", reason = "use zfs_alloc::TryVec::try_resize" },
+    { path = "alloc::string::String::with_capacity", reason = "use zfs_alloc::TryString::try_with_cap" },
+    { path = "alloc::string::String::push_str", reason = "use zfs_alloc::TryString::try_push_str" },
+]
+
+disallowed-macros = [
+    { path = "alloc::vec", reason = "use zfs_alloc::try_vec!" },
+    { path = "std::format", reason = "avoid infallible formatting allocations in kernel code" },
+]

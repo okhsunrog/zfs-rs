@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 //! zfs-fuse: mount a ZFS dataset read-only in userspace via FUSE.
 //!
 //! Same core crates as the kernel module, driven through `fuser` instead of

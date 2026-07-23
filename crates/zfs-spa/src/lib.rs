@@ -17,7 +17,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use zfs_ondisk::blkptr::{BlockPtr, Bp, ChecksumType, CompressType, Dva, EmbeddedBp};
-use zfs_ondisk::checksum;
+use zfs_ondisk::checksum::{self, ZecStatus};
+
+/// Old-style gang header size (`SPA_OLD_GANGBLOCKSIZE`). Dynamic gang
+/// headers (a recent pool feature) are not handled.
+const GANG_HEADER_SIZE: usize = 512;
+const BP_SIZE: usize = 128;
 
 /// Byte offset of the allocatable region on every leaf vdev: two front
 /// labels (2 x 256 KiB) plus the 3.5 MiB boot region. DVA offsets are
@@ -188,24 +193,32 @@ impl<V: Vdev> Spa<V> {
     }
 
     fn read_normal(&self, bp: &BlockPtr) -> Result<Vec<u8>> {
+        let phys = self.read_physical(bp)?;
+        decompress(&phys, bp.compress_type(), bp.lsize as usize)
+    }
+
+    /// The physical (compressed, still-encoded) bytes a bp points to,
+    /// trying every DVA copy. Handles gang blocks; does not decompress.
+    fn read_physical(&self, bp: &BlockPtr) -> Result<Vec<u8>> {
         let mut last = SpaError::NoData;
         for dva in bp.dvas.iter().flatten() {
-            match self.read_dva_verified(bp, dva) {
-                Ok(buf) => return decompress(&buf, bp.compress_type(), bp.lsize as usize),
+            let r = if dva.gang {
+                self.read_gang(bp, dva)
+            } else {
+                self.read_dva_leaf(bp, dva)
+            };
+            match r {
+                Ok(buf) => return Ok(buf),
                 Err(e) => last = e,
             }
         }
         Err(last)
     }
 
-    fn read_dva_verified(&self, bp: &BlockPtr, dva: &Dva) -> Result<Vec<u8>> {
-        if dva.gang {
-            return Err(SpaError::Unsupported("gang block"));
-        }
-        let top = self
-            .tops
-            .get(dva.vdev as usize)
-            .ok_or(SpaError::NoSuchVdev(dva.vdev))?;
+    /// Read and checksum-verify a single (non-gang) DVA copy, trying every
+    /// mirror candidate.
+    fn read_dva_leaf(&self, bp: &BlockPtr, dva: &Dva) -> Result<Vec<u8>> {
+        let top = self.tops.get(dva.vdev as usize).ok_or(SpaError::NoSuchVdev(dva.vdev))?;
         let psize = bp.psize as usize;
         let mut last = SpaError::BadChecksum;
         for cand in 0..top.candidates() {
@@ -228,6 +241,46 @@ impl<V: Vdev> Spa<V> {
             last = SpaError::BadChecksum;
         }
         Err(last)
+    }
+
+    /// Assemble a gang block: read the self-checksummed gang header, then
+    /// concatenate the physical bytes of its child bps (each recursively,
+    /// as a child may itself be a gang).
+    fn read_gang(&self, bp: &BlockPtr, dva: &Dva) -> Result<Vec<u8>> {
+        let top = self.tops.get(dva.vdev as usize).ok_or(SpaError::NoSuchVdev(dva.vdev))?;
+        // Gang header is self-checksummed with verifier [vdev, offset, txg];
+        // txg is the block's physical birth (falling back to logical).
+        let txg = if bp.phys_birth != 0 { bp.phys_birth } else { bp.birth };
+        let verifier = [dva.vdev as u64, dva.offset, txg, 0];
+
+        let mut hdr = vec![0u8; GANG_HEADER_SIZE];
+        let mut ok = false;
+        for cand in 0..top.candidates() {
+            if top.read_at(dva.offset, &mut hdr, cand).is_ok()
+                && checksum::verify_zec(&hdr, verifier) == ZecStatus::Good
+            {
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            return Err(SpaError::BadChecksum);
+        }
+
+        let nptrs = (GANG_HEADER_SIZE - checksum::ZEC_SIZE) / BP_SIZE;
+        let mut out = Vec::new();
+        for g in 0..nptrs {
+            let child = Bp::parse(&hdr[g * BP_SIZE..])
+                .map_err(|_| SpaError::Unsupported("bad gang child bp"))?;
+            match child {
+                Bp::Hole => continue,
+                Bp::Normal(cbp) => out.extend_from_slice(&self.read_physical(&cbp)?),
+                Bp::Embedded(_) => {
+                    return Err(SpaError::Unsupported("embedded gang child"));
+                }
+            }
+        }
+        Ok(out)
     }
 }
 

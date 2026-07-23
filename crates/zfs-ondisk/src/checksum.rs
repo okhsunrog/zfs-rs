@@ -38,6 +38,53 @@ pub fn fletcher4(data: &[u8]) -> ZioCksum {
     [a, b, c, d]
 }
 
+/// Self-checksumming (`ZEC`) tail: a magic plus a `ZioCksum`, at the end
+/// of the block.
+pub const ZEC_SIZE: usize = 40;
+pub const ZEC_MAGIC: u64 = 0x0210da7ab10c7a11;
+
+/// Result of verifying an embedded (ZEC) block checksum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZecStatus {
+    Good,
+    Bad,
+    /// No ZEC magic present (slot never written).
+    Missing,
+}
+
+/// Verify a ZEC-tailed block. Self-checksummed blocks (labels, uberblocks,
+/// gang headers) store SHA-256 over the whole block computed *with* a
+/// type-specific verifier temporarily written into the checksum slot;
+/// re-inserting `verifier` and hashing must reproduce the stored value.
+///
+/// Verifiers: label = `[disk_offset, 0, 0, 0]`; gang header =
+/// `[vdev, dva_offset, phys_birth, 0]`.
+pub fn verify_zec(buf: &[u8], verifier: ZioCksum) -> ZecStatus {
+    if buf.len() < ZEC_SIZE {
+        return ZecStatus::Missing;
+    }
+    let eck_at = buf.len() - ZEC_SIZE;
+    let magic = u64::from_le_bytes(buf[eck_at..eck_at + 8].try_into().unwrap());
+    if magic != ZEC_MAGIC {
+        return ZecStatus::Missing;
+    }
+    let mut expected: ZioCksum = [0; 4];
+    for (i, word) in expected.iter_mut().enumerate() {
+        let at = eck_at + 8 + i * 8;
+        *word = u64::from_le_bytes(buf[at..at + 8].try_into().unwrap());
+    }
+    let mut work = alloc::vec::Vec::from(buf);
+    for (i, w) in verifier.iter().enumerate() {
+        let at = eck_at + 8 + i * 8;
+        work[at..at + 8].copy_from_slice(&w.to_le_bytes());
+    }
+    if sha256(&work) == expected {
+        ZecStatus::Good
+    } else {
+        ZecStatus::Bad
+    }
+}
+
 /// SHA-256 folded into a `ZioCksum` the way `zio_checksum_SHA256` does:
 /// each 8-byte chunk of the digest becomes one word, read big-endian.
 pub fn sha256(data: &[u8]) -> ZioCksum {

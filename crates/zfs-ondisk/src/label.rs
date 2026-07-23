@@ -14,7 +14,7 @@
 
 use alloc::vec::Vec;
 
-use crate::checksum::{ZioCksum, sha256};
+use crate::checksum::{self, ZecStatus};
 use crate::nvlist::NvList;
 use crate::uberblock::{MAX_UBERBLOCK_SHIFT, UBERBLOCK_SHIFT, Uberblock};
 use crate::{Error, Result};
@@ -26,18 +26,10 @@ pub const VDEV_PHYS_SIZE: usize = 112 * 1024;
 pub const UB_RING_OFFSET: usize = 128 * 1024;
 pub const UB_RING_SIZE: usize = 128 * 1024;
 
-/// `zio_eck_t`: embedded checksum tail (magic + zio_cksum_t).
-pub const ZEC_SIZE: usize = 40;
-pub const ZEC_MAGIC: u64 = 0x0210da7ab10c7a11;
+pub const ZEC_SIZE: usize = checksum::ZEC_SIZE;
 
-/// Whether an embedded (ZEC) label checksum verified.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CksumStatus {
-    Good,
-    Bad,
-    /// No ZEC magic present (slot never written).
-    Missing,
-}
+/// Whether an embedded (ZEC) checksum verified.
+pub type CksumStatus = ZecStatus;
 
 #[derive(Debug, Clone)]
 pub struct UbSlot {
@@ -66,28 +58,10 @@ pub fn label_offsets(psize: u64) -> [u64; LABEL_COUNT] {
     [0, LABEL_SIZE, aligned - 2 * LABEL_SIZE, aligned - LABEL_SIZE]
 }
 
-/// Verify a ZEC-tailed block: the checksum is SHA-256 over the whole buffer
-/// with the cksum words replaced by a verifier holding the block's absolute
+/// Verify a label/uberblock ZEC block: verifier is the block's absolute
 /// byte offset on the vdev.
 fn verify_zec(buf: &[u8], disk_offset: u64) -> CksumStatus {
-    let eck_at = buf.len() - ZEC_SIZE;
-    let magic = u64::from_le_bytes(buf[eck_at..eck_at + 8].try_into().unwrap());
-    if magic != ZEC_MAGIC {
-        return CksumStatus::Missing;
-    }
-    let mut expected: ZioCksum = [0; 4];
-    for (i, word) in expected.iter_mut().enumerate() {
-        let at = eck_at + 8 + i * 8;
-        *word = u64::from_le_bytes(buf[at..at + 8].try_into().unwrap());
-    }
-    let mut work = buf.to_vec();
-    work[eck_at + 8..eck_at + 16].copy_from_slice(&disk_offset.to_le_bytes());
-    work[eck_at + 16..eck_at + 40].fill(0);
-    if sha256(&work) == expected {
-        CksumStatus::Good
-    } else {
-        CksumStatus::Bad
-    }
+    checksum::verify_zec(buf, [disk_offset, 0, 0, 0])
 }
 
 /// Parse one 256 KiB label copy. `offset` is where this copy sits on the

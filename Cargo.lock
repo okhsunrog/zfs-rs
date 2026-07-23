@@ -619,6 +619,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "zfs-alloc"
+version = "0.1.0"
+
+[[package]]
 name = "zfs-dmu"
 version = "0.1.0"
 dependencies = [

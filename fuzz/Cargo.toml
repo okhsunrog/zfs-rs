@@ -1,0 +1,43 @@
+[package]
+name = "zfs-rs-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+zfs-ondisk = { path = "../crates/zfs-ondisk" }
+zfs-dmu = { path = "../crates/zfs-dmu" }
+
+[[bin]]
+name = "nvlist"
+path = "fuzz_targets/nvlist.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "label"
+path = "fuzz_targets/label.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dnode_ub_bp"
+path = "fuzz_targets/dnode_ub_bp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zap"
+path = "fuzz_targets/zap.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

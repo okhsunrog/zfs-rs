@@ -8,3 +8,6 @@ kmod/modules.order
 kmod/.module-common.o
 kmod/*.a
 kmod/zfs-kernel-target.json
+fuzz/target
+fuzz/corpus
+fuzz/artifacts

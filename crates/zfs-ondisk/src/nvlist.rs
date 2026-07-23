@@ -47,7 +47,7 @@ impl NvList {
             return Err(Error::BadEncoding);
         }
         let mut xdr = Xdr::new(&buf[4..]);
-        parse_nvlist_body(&mut xdr)
+        parse_nvlist_body(&mut xdr, 0)
     }
 
     pub fn get(&self, name: &str) -> Option<&NvValue> {
@@ -130,8 +130,15 @@ impl<'a> Xdr<'a> {
     }
 }
 
+/// Nesting bound: real configs are ~5 deep; this only guards the stack
+/// against hostile images.
+const MAX_DEPTH: u32 = 32;
+
 /// nvlist body: version, flags, then pairs until a (0, 0) size sentinel.
-fn parse_nvlist_body(xdr: &mut Xdr) -> Result<NvList> {
+fn parse_nvlist_body(xdr: &mut Xdr, depth: u32) -> Result<NvList> {
+    if depth > MAX_DEPTH {
+        return Err(Error::Corrupt("nvlist nested too deeply"));
+    }
     let _version = xdr.i32()?;
     let _nvflag = xdr.u32()?;
     let mut pairs = Vec::new();
@@ -148,7 +155,7 @@ fn parse_nvlist_body(xdr: &mut Xdr) -> Result<NvList> {
         let name = xdr.string()?;
         let ty = xdr.i32()?;
         let nelem = xdr.u32()?;
-        let value = parse_value(xdr, ty, nelem)?;
+        let value = parse_value(xdr, ty, nelem, depth)?;
         if matches!(value, NvValue::Unknown { .. }) {
             // Skip the undecoded payload using the pair's own size field.
             xdr.pos = pair_start
@@ -175,7 +182,7 @@ const DT_NVLIST: i32 = 19;
 const DT_NVLIST_ARRAY: i32 = 20;
 const DT_BOOLEAN_VALUE: i32 = 21;
 
-fn parse_value(xdr: &mut Xdr, ty: i32, nelem: u32) -> Result<NvValue> {
+fn parse_value(xdr: &mut Xdr, ty: i32, nelem: u32, depth: u32) -> Result<NvValue> {
     // Guard array counts against absurd values before allocating.
     let remaining = xdr.buf.len() - xdr.pos;
     if nelem as usize > remaining {
@@ -203,11 +210,11 @@ fn parse_value(xdr: &mut Xdr, ty: i32, nelem: u32) -> Result<NvValue> {
             }
             NvValue::StringArray(vals)
         }
-        DT_NVLIST => NvValue::List(parse_nvlist_body(xdr)?),
+        DT_NVLIST => NvValue::List(parse_nvlist_body(xdr, depth + 1)?),
         DT_NVLIST_ARRAY => {
             let mut vals = Vec::with_capacity(nelem as usize);
             for _ in 0..nelem {
-                vals.push(parse_nvlist_body(xdr)?);
+                vals.push(parse_nvlist_body(xdr, depth + 1)?);
             }
             NvValue::ListArray(vals)
         }

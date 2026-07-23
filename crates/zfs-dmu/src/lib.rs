@@ -71,11 +71,22 @@ impl DnodePhys {
         if !(1..=3).contains(&nblkptr) {
             return Err(DmuError::Corrupt("dnode nblkptr out of range"));
         }
+        // Bound the fields later used as shift amounts / loop extents so a
+        // corrupted dnode can't overflow shifts or run the walker wild.
+        if bytes[1] > 24 {
+            return Err(DmuError::Corrupt("dnode indblkshift out of range"));
+        }
+        if bytes[2] > 30 {
+            return Err(DmuError::Corrupt("dnode nlevels out of range"));
+        }
         let bonuslen = u16::from_le_bytes(bytes[10..12].try_into().unwrap());
         let bonus_off = DNODE_CORE_SIZE + nblkptr as usize * 128;
         let extra_slots = bytes[12];
         let dnode_len = DNODE_SIZE * (1 + extra_slots as usize);
-        if bonus_off + bonuslen as usize > dnode_len {
+        // The bonus must fit both the logical dnode and the buffer we were
+        // handed (extra_slots may claim more space than is present).
+        let bonus_end = bonus_off + bonuslen as usize;
+        if bonus_end > dnode_len || bonus_end > bytes.len() {
             return Err(DmuError::Corrupt("dnode bonus overflows dnode"));
         }
         let mut blkptrs = Vec::with_capacity(nblkptr as usize);
@@ -293,6 +304,11 @@ pub mod zap {
     }
 
     fn leaf_entries(block: &[u8], out: &mut Vec<(String, RawValue)>) -> Result<()> {
+        // The layout math below assumes a power-of-two block of at least
+        // 512 bytes; anything else is a corrupted zap object.
+        if block.len() < 512 || !block.len().is_power_of_two() {
+            return Err(DmuError::Corrupt("bad zap leaf block size"));
+        }
         if u32::from_le_bytes(block[24..28].try_into().unwrap()) != ZAP_LEAF_MAGIC {
             return Err(DmuError::Corrupt("bad zap leaf magic"));
         }
@@ -344,6 +360,17 @@ pub mod zap {
             let at = self.chunks_off + i * ZAP_LEAF_CHUNKSIZE;
             Ok(&self.block[at..at + ZAP_LEAF_CHUNKSIZE])
         }
+    }
+
+    /// Fuzzing entry point: exercise raw ZAP block parsers on arbitrary
+    /// bytes. Not part of the API.
+    #[doc(hidden)]
+    pub fn fuzz_zap_block(block: &[u8]) {
+        if block.len() >= MZAP_ENT_LEN {
+            let _ = micro_entries(block);
+        }
+        let mut out = Vec::new();
+        let _ = leaf_entries(block, &mut out);
     }
 
     /// Read `len` bytes from a chain of ARRAY chunks.

@@ -61,8 +61,11 @@ so the kernel build can use kernel mutexes.
    datasets via DSL ZAPs (`zfs-inspect datasets` ≈ `zdb -d`).
 3. **M3 — read files** ✅ (2026-07-22): ZPL layer — directory ZAP lookup, SA-based znodes,
    file content reads incl. indirect blocks (`zfs-inspect cat <dataset> <path>`).
-4. **M4 — breadth**: raidz reading, gang blocks, compression matrix, holes;
-   fuzzing the parsers (cargo-fuzz) against corrupted images.
+4. **M4 — breadth** 🟡 (2026-07-23): stripe/mirror/raidz1-3 reads (byte-exact
+   vs real pools, incl. degraded mirror), full decompression matrix
+   (lz4/zstd-magicless/gzip-zlib/lzjb/zle/off), holes; parsers fuzzed with
+   cargo-fuzz (nvlist/label/dnode·ub·bp/zap), one dnode OOB found+fixed.
+   Still open: gang blocks, raidz parity *reconstruction* (healthy-path only).
 5. **M5 — FUSE mount** (optional but cheap once M3 works).
 6. **M6 — kmod** ✅ (2026-07-22): QEMU + Rust kernel, `zfs_rs.ko` read-only mount
    of a real OpenZFS pool (single file vdev; dataset= mount option, dirs,

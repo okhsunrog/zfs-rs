@@ -272,6 +272,29 @@ impl<'a, V: Vdev> Zpl<'a, V> {
         })
     }
 
+    /// Read a symlink's target. `ZPL_SYMLINK` lives in the bonus SA bundle
+    /// for short targets; longer ones spill into the dnode's spill block,
+    /// which holds a second SA bundle in the same format.
+    pub fn readlink(&self, obj: u64) -> Result<Vec<u8>> {
+        let dn = self.os.read_dnode(obj)?;
+        if dn.bonustype != DMU_OT_SA {
+            return Err(ZplError::Unsupported("non-SA znode (legacy bonus)"));
+        }
+        let num = *self.sa.by_name.get("ZPL_SYMLINK").ok_or(ZplError::NotFound)?;
+
+        // ZPL_SYMLINK is a variable-length attribute, so its SA slot length
+        // is exactly the target length. Try the bonus, then the spill.
+        let offsets = self.sa.decode(&dn.bonus)?;
+        if let Some(&(at, len)) = offsets.get(&num) {
+            return Ok(dn.bonus[at..at + len].to_vec());
+        }
+        let spill_bp = dn.spill.as_ref().ok_or(ZplError::NotFound)?;
+        let spill = self.os.read_bp(spill_bp).map_err(ZplError::Dmu)?;
+        let offsets = self.sa.decode(&spill)?;
+        let &(at, len) = offsets.get(&num).ok_or(ZplError::NotFound)?;
+        Ok(spill[at..at + len].to_vec())
+    }
+
     /// List a directory object.
     pub fn readdir(&self, dir_obj: u64) -> Result<Vec<DirEntry>> {
         let dn = self.os.read_dnode(dir_obj)?;

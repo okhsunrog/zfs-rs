@@ -188,9 +188,11 @@ impl Filesystem for ZfsFuse {
         reply.ok();
     }
 
-    fn readlink(&self, _req: &Request, _ino: INodeNo, reply: ReplyData) {
-        // Symlink targets (SA ZPL_SYMLINK / spill) are not decoded yet.
-        reply.error(Errno::ENOSYS);
+    fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+        match self.zpl.readlink(self.zobj(ino.0)) {
+            Ok(target) => reply.data(&target),
+            Err(_) => reply.error(Errno::EIO),
+        }
     }
 }
 

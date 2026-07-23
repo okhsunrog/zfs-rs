@@ -53,6 +53,7 @@ pub struct DnodePhys {
     pub nlevels: u8,
     pub nblkptr: u8,
     pub bonustype: u8,
+    pub flags: u8,
     pub datablkszsec: u16,
     pub bonuslen: u16,
     pub extra_slots: u8,
@@ -60,7 +61,13 @@ pub struct DnodePhys {
     pub used: u64,
     pub blkptrs: Vec<Bp>,
     pub bonus: Vec<u8>,
+    /// The spill blkptr (`DN_SPILL_BLKPTR`), present when the SA data
+    /// overflowed the bonus (`DNODE_FLAG_SPILL_BLKPTR`).
+    pub spill: Option<Bp>,
 }
+
+/// `DNODE_FLAG_SPILL_BLKPTR`.
+const DNODE_FLAG_SPILL_BLKPTR: u8 = 1 << 2;
 
 impl DnodePhys {
     pub fn parse(bytes: &[u8]) -> Result<DnodePhys> {
@@ -93,12 +100,22 @@ impl DnodePhys {
         for i in 0..nblkptr as usize {
             blkptrs.push(Bp::parse(&bytes[DNODE_CORE_SIZE + i * 128..])?);
         }
+        let flags = bytes[7];
+        // The spill bp is the last 128 bytes of the (possibly multi-slot)
+        // dnode. We only have the slots present in `bytes`.
+        let spill = if flags & DNODE_FLAG_SPILL_BLKPTR != 0 && dnode_len >= 128 {
+            let at = dnode_len - 128;
+            (at + 128 <= bytes.len()).then(|| Bp::parse(&bytes[at..])).transpose()?
+        } else {
+            None
+        };
         Ok(DnodePhys {
             obj_type: bytes[0],
             indblkshift: bytes[1],
             nlevels: bytes[2],
             nblkptr,
             bonustype: bytes[4],
+            flags,
             datablkszsec: u16::from_le_bytes(bytes[8..10].try_into().unwrap()),
             bonuslen,
             extra_slots,
@@ -106,6 +123,7 @@ impl DnodePhys {
             used: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
             blkptrs,
             bonus: bytes[bonus_off..bonus_off + bonuslen as usize].to_vec(),
+            spill,
         })
     }
 
@@ -176,6 +194,12 @@ impl<'a, V: Vdev> Objset<'a, V> {
             Bp::Hole => Ok(vec![0u8; dn.datablksz()]),
             bp => Ok(self.spa.read_bp(&bp)?),
         }
+    }
+
+    /// Read (verify + decompress) the block behind a bp — e.g. a dnode's
+    /// spill block.
+    pub fn read_bp(&self, bp: &Bp) -> Result<Vec<u8>> {
+        Ok(self.spa.read_bp(bp)?)
     }
 
     /// Read object `obj`'s dnode out of this object set's dnode array.

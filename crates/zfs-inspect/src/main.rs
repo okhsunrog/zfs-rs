@@ -58,6 +58,12 @@ enum Command {
         #[arg(long)]
         dump: Option<u64>,
     },
+    /// Print a symlink's target.
+    Readlink {
+        path: PathBuf,
+        dataset: String,
+        link: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -67,7 +73,22 @@ fn main() -> Result<()> {
         Command::Ls { path, dataset, dir } => ls(&path, &dataset, &dir),
         Command::Cat { path, dataset, file } => cat(&path, &dataset, &file),
         Command::Blocks { path, dataset, file, dump } => blocks(&path, &dataset, &file, dump),
+        Command::Readlink { path, dataset, link } => readlink(&path, &dataset, &link),
     }
+}
+
+fn readlink(path: &PathBuf, dataset: &str, link: &str) -> Result<()> {
+    with_zpl(path, dataset, |zpl| {
+        let (obj, ftype) = zpl
+            .resolve(link)
+            .map_err(|e| anyhow::anyhow!("resolving '{link}': {e:?}"))?;
+        if ftype != FileType::Symlink {
+            bail!("'{link}' is not a symlink");
+        }
+        let target = zpl.readlink(obj).map_err(|e| anyhow::anyhow!("readlink: {e:?}"))?;
+        println!("{}", String::from_utf8_lossy(&target));
+        Ok(())
+    })
 }
 
 fn blocks(path: &PathBuf, dataset: &str, file: &str, dump: Option<u64>) -> Result<()> {

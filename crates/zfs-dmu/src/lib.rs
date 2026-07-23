@@ -10,9 +10,9 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
+use zfs_alloc::{TryCollect, TrySlice, TryString, TryVec, try_vec};
 use zfs_ondisk::blkptr::Bp;
 use zfs_spa::{Spa, SpaError, Vdev};
 
@@ -29,6 +29,14 @@ pub enum DmuError {
     Unsupported(&'static str),
     /// Object number beyond the object set, or ZAP name not present.
     NotFound,
+    /// Memory allocation failed.
+    Alloc,
+}
+
+impl From<zfs_alloc::AllocError> for DmuError {
+    fn from(_: zfs_alloc::AllocError) -> Self {
+        DmuError::Alloc
+    }
 }
 
 impl From<SpaError> for DmuError {
@@ -96,9 +104,9 @@ impl DnodePhys {
         if bonus_end > dnode_len || bonus_end > bytes.len() {
             return Err(DmuError::Corrupt("dnode bonus overflows dnode"));
         }
-        let mut blkptrs = Vec::with_capacity(nblkptr as usize);
+        let mut blkptrs = Vec::try_with_cap(nblkptr as usize)?;
         for i in 0..nblkptr as usize {
-            blkptrs.push(Bp::parse(&bytes[DNODE_CORE_SIZE + i * 128..])?);
+            blkptrs.try_push(Bp::parse(&bytes[DNODE_CORE_SIZE + i * 128..])?)?;
         }
         let flags = bytes[7];
         // The spill bp is the last 128 bytes of the (possibly multi-slot)
@@ -122,7 +130,7 @@ impl DnodePhys {
             maxblkid: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
             used: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
             blkptrs,
-            bonus: bytes[bonus_off..bonus_off + bonuslen as usize].to_vec(),
+            bonus: bytes[bonus_off..bonus_off + bonuslen as usize].try_to_vec()?,
             spill,
         })
     }
@@ -191,7 +199,7 @@ impl<'a, V: Vdev> Objset<'a, V> {
     /// Read logical block `blkid` of an object. Holes read back as zeros.
     pub fn read_block(&self, dn: &DnodePhys, blkid: u64) -> Result<Vec<u8>> {
         match self.block_bp(dn, blkid)? {
-            Bp::Hole => Ok(vec![0u8; dn.datablksz()]),
+            Bp::Hole => Ok(try_vec![0u8; dn.datablksz()]?),
             bp => Ok(self.spa.read_bp(&bp)?),
         }
     }
@@ -250,13 +258,17 @@ pub mod zap {
         }
 
         /// The value as a u16 array (e.g. SA layout attribute lists).
-        pub fn as_u16s(&self) -> Option<Vec<u16>> {
-            (self.intlen == 2).then(|| {
-                self.data
-                    .chunks_exact(2)
-                    .map(|c| u16::from_be_bytes(c.try_into().unwrap()))
-                    .collect()
-            })
+        /// `Ok(None)` if the value isn't a u16 array.
+        pub fn as_u16s(&self) -> Result<Option<Vec<u16>>> {
+            if self.intlen != 2 {
+                return Ok(None);
+            }
+            let v = self
+                .data
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes(c.try_into().unwrap()))
+                .try_collect_vec()?;
+            Ok(Some(v))
         }
     }
 
@@ -282,10 +294,11 @@ pub mod zap {
         os: &Objset<'_, V>,
         dn: &DnodePhys,
     ) -> Result<Vec<(String, u64)>> {
-        Ok(raw_entries(os, dn)?
+        raw_entries(os, dn)?
             .into_iter()
             .filter_map(|(name, v)| v.as_u64().map(|v| (name, v)))
-            .collect())
+            .try_collect_vec()
+            .map_err(Into::into)
     }
 
     fn micro_entries(block: &[u8]) -> Result<Vec<(String, RawValue)>> {
@@ -299,10 +312,10 @@ pub mod zap {
             }
             let name = core::str::from_utf8(&name[..len])
                 .map_err(|_| DmuError::Corrupt("non-UTF-8 zap name"))?;
-            out.push((
-                String::from(name),
-                RawValue { intlen: 8, data: value.to_be_bytes().to_vec() },
-            ));
+            out.try_push((
+                String::try_from_str(name)?,
+                RawValue { intlen: 8, data: value.to_be_bytes().as_slice().try_to_vec()? },
+            ))?;
         }
         Ok(out)
     }
@@ -364,7 +377,7 @@ pub mod zap {
             // Fat ZAP array values are stored big-endian.
             let value_len = value_intlen as usize * value_numints as usize;
             let data = read_array(&chunks, value_chunk, value_len)?;
-            out.push((String::from(name), RawValue { intlen: value_intlen, data }));
+            out.try_push((String::try_from_str(name)?, RawValue { intlen: value_intlen, data }))?;
         }
         Ok(())
     }
@@ -399,7 +412,7 @@ pub mod zap {
 
     /// Read `len` bytes from a chain of ARRAY chunks.
     fn read_array(chunks: &Chunks<'_>, first: u16, len: usize) -> Result<Vec<u8>> {
-        let mut bytes = Vec::with_capacity(len);
+        let mut bytes = Vec::try_with_cap(len)?;
         let mut next = first;
         while bytes.len() < len {
             if next == CHAIN_END {
@@ -410,6 +423,7 @@ pub mod zap {
                 return Err(DmuError::Corrupt("zap array chain hits non-array"));
             }
             let take = ZAP_LEAF_ARRAY_BYTES.min(len - bytes.len());
+            // Within the reserved `len`, so this cannot reallocate.
             bytes.extend_from_slice(&c[1..1 + take]);
             next = u16::from_le_bytes(c[22..24].try_into().unwrap());
         }
@@ -684,9 +698,10 @@ pub mod dsl {
         let mut out = Vec::new();
         for (name, obj) in zap::entries(mos, &zap_dn)? {
             let dn = mos.read_dnode(obj)?;
-            out.push((name, DslDataset::parse(&dn.bonus)?));
+            out.try_push((name, DslDataset::parse(&dn.bonus)?))?;
         }
-        out.sort_by(|a, b| a.1.creation_txg.cmp(&b.1.creation_txg));
+        // sort_unstable avoids the temp-buffer allocation of stable sort.
+        out.sort_unstable_by(|a, b| a.1.creation_txg.cmp(&b.1.creation_txg));
         Ok(out)
     }
 
@@ -699,7 +714,7 @@ pub mod dsl {
         let obj_dir = mos.read_dnode(OBJECT_DIRECTORY)?;
         let root_dir_obj = zap::lookup(mos, &obj_dir, "root_dataset")?;
         let mut out = Vec::new();
-        walk_dir(mos, root_dir_obj, String::from(pool_name), &mut out)?;
+        walk_dir(mos, root_dir_obj, String::try_from_str(pool_name)?, &mut out)?;
         Ok(out)
     }
 
@@ -717,16 +732,20 @@ pub mod dsl {
         } else {
             None
         };
-        out.push(DatasetEntry { name: name.clone(), dir_obj, head });
+        out.try_push(DatasetEntry {
+            name: String::try_from_str(&name)?,
+            dir_obj,
+            head,
+        })?;
 
         if dir.child_dir_zapobj != 0 {
             let child_zap = mos.read_dnode(dir.child_dir_zapobj)?;
             let mut children = zap::entries(mos, &child_zap)?;
-            children.sort();
+            children.sort_unstable();
             for (child_name, child_obj) in children {
-                let mut full = name.clone();
-                full.push('/');
-                full.push_str(&child_name);
+                let mut full = String::try_from_str(&name)?;
+                full.try_push('/')?;
+                full.try_push_str(&child_name)?;
                 walk_dir(mos, child_obj, full, out)?;
             }
         }

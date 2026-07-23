@@ -14,6 +14,8 @@
 
 use alloc::vec::Vec;
 
+use zfs_alloc::TryVec;
+
 use crate::checksum::{self, ZecStatus};
 use crate::nvlist::NvList;
 use crate::uberblock::{MAX_UBERBLOCK_SHIFT, UBERBLOCK_SHIFT, Uberblock};
@@ -60,7 +62,7 @@ pub fn label_offsets(psize: u64) -> [u64; LABEL_COUNT] {
 
 /// Verify a label/uberblock ZEC block: verifier is the block's absolute
 /// byte offset on the vdev.
-fn verify_zec(buf: &[u8], disk_offset: u64) -> CksumStatus {
+fn verify_zec(buf: &[u8], disk_offset: u64) -> Result<CksumStatus> {
     checksum::verify_zec(buf, [disk_offset, 0, 0, 0])
 }
 
@@ -71,7 +73,7 @@ pub fn parse_label(buf: &[u8], index: usize, offset: u64) -> Result<Label> {
         return Err(Error::Truncated);
     }
     let phys = &buf[VDEV_PHYS_OFFSET..VDEV_PHYS_OFFSET + VDEV_PHYS_SIZE];
-    let config_cksum = verify_zec(phys, offset + VDEV_PHYS_OFFSET as u64);
+    let config_cksum = verify_zec(phys, offset + VDEV_PHYS_OFFSET as u64)?;
     let config = NvList::parse(&phys[..VDEV_PHYS_SIZE - ZEC_SIZE])?;
 
     // Uberblock slot size depends on the vdev's ashift, from the config.
@@ -88,11 +90,11 @@ pub fn parse_label(buf: &[u8], index: usize, offset: u64) -> Result<Label> {
         match Uberblock::parse(slot) {
             Ok(ub) => {
                 let slot_offset = offset + (UB_RING_OFFSET + i * slot_size) as u64;
-                uberblocks.push(UbSlot {
+                uberblocks.try_push(UbSlot {
                     index: i,
                     uberblock: ub,
-                    cksum: verify_zec(slot, slot_offset),
-                });
+                    cksum: verify_zec(slot, slot_offset)?,
+                })?;
             }
             Err(Error::BadMagic(_)) => continue,
             Err(e) => return Err(e),

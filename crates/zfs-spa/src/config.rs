@@ -6,6 +6,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use zfs_alloc::{TryString, TryVec};
 use zfs_ondisk::nvlist::NvList;
 
 use crate::{Result, SpaError};
@@ -35,8 +36,17 @@ pub enum TopSpec {
 fn leaf(nv: &NvList) -> Result<LeafSpec> {
     Ok(LeafSpec {
         guid: nv.get_u64("guid").ok_or(SpaError::Unsupported("leaf without guid"))?,
-        path: nv.get_str("path").map(String::from),
+        path: nv.get_str("path").map(String::try_from_str).transpose()?,
     })
+}
+
+/// Parse the `children` array of a vdev nvlist into leaf specs.
+fn leaf_children(nv: &NvList, what: &'static str) -> Result<Vec<LeafSpec>> {
+    let mut out = Vec::new();
+    for child in nv.get_list_array("children").ok_or(SpaError::Unsupported(what))? {
+        out.try_push(leaf(child)?)?;
+    }
+    Ok(out)
 }
 
 /// Parse a `vdev_tree` nvlist into top-level vdev specs.
@@ -45,52 +55,41 @@ fn leaf(nv: &NvList) -> Result<LeafSpec> {
 /// belongs to (the full tree lives in the MOS config object), so this
 /// usually returns one entry; a "root"-typed tree yields all its children.
 pub fn parse_vdev_tree(tree: &NvList) -> Result<Vec<TopEntry>> {
-    let tops: Vec<&NvList> = if tree.get_str("type") == Some("root") {
-        tree.get_list_array("children")
+    let mut tops: Vec<&NvList> = Vec::new();
+    if tree.get_str("type") == Some("root") {
+        for c in tree
+            .get_list_array("children")
             .ok_or(SpaError::Unsupported("root vdev without children"))?
-            .iter()
-            .collect()
+        {
+            tops.try_push(c)?;
+        }
     } else {
-        alloc::vec![tree]
-    };
+        tops.try_push(tree)?;
+    }
 
-    let mut out = Vec::with_capacity(tops.len());
+    let mut out = Vec::try_with_cap(tops.len())?;
     for top in tops {
         let ty = top.get_str("type").ok_or(SpaError::Unsupported("vdev without type"))?;
         let id = top.get_u64("id").ok_or(SpaError::Unsupported("vdev without id"))?;
         let spec = match ty {
             "file" | "disk" => TopSpec::Leaf(leaf(top)?),
-            "mirror" => {
-                let children = top
-                    .get_list_array("children")
-                    .ok_or(SpaError::Unsupported("mirror without children"))?
-                    .iter()
-                    .map(leaf)
-                    .collect::<Result<Vec<_>>>()?;
-                TopSpec::Mirror { children }
-            }
-            "raidz" => {
-                let children = top
-                    .get_list_array("children")
-                    .ok_or(SpaError::Unsupported("raidz without children"))?
-                    .iter()
-                    .map(leaf)
-                    .collect::<Result<Vec<_>>>()?;
-                TopSpec::Raidz {
-                    children,
-                    nparity: top
-                        .get_u64("nparity")
-                        .ok_or(SpaError::Unsupported("raidz without nparity"))?
-                        as u32,
-                    ashift: top
-                        .get_u64("ashift")
-                        .ok_or(SpaError::Unsupported("raidz without ashift"))?
-                        as u32,
-                }
-            }
+            "mirror" => TopSpec::Mirror {
+                children: leaf_children(top, "mirror without children")?,
+            },
+            "raidz" => TopSpec::Raidz {
+                children: leaf_children(top, "raidz without children")?,
+                nparity: top
+                    .get_u64("nparity")
+                    .ok_or(SpaError::Unsupported("raidz without nparity"))?
+                    as u32,
+                ashift: top
+                    .get_u64("ashift")
+                    .ok_or(SpaError::Unsupported("raidz without ashift"))?
+                    as u32,
+            },
             _ => return Err(SpaError::Unsupported("vdev type")),
         };
-        out.push(TopEntry { id, spec });
+        out.try_push(TopEntry { id, spec })?;
     }
     Ok(out)
 }

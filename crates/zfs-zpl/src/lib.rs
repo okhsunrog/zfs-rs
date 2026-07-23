@@ -8,10 +8,10 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use zfs_alloc::{SortedMap, TryCollect, TrySlice, TryString, TryVec};
 use zfs_dmu::{DmuError, Objset, zap};
 use zfs_spa::Vdev;
 
@@ -37,6 +37,14 @@ pub enum ZplError {
     NotAFile,
     Corrupt(&'static str),
     Unsupported(&'static str),
+    /// Memory allocation failed.
+    Alloc,
+}
+
+impl From<zfs_alloc::AllocError> for ZplError {
+    fn from(_: zfs_alloc::AllocError) -> Self {
+        ZplError::Alloc
+    }
 }
 
 impl From<DmuError> for ZplError {
@@ -118,11 +126,11 @@ pub struct Znode {
 /// The SA attribute registry + layouts of one dataset, resolved at mount.
 struct SaContext {
     /// attr name -> attr number
-    by_name: BTreeMap<String, u16>,
+    by_name: SortedMap<String, u16>,
     /// attr number -> fixed length (0 = variable)
-    lengths: BTreeMap<u16, u16>,
+    lengths: SortedMap<u16, u16>,
     /// layout number -> ordered attr numbers
-    layouts: BTreeMap<u16, Vec<u16>>,
+    layouts: SortedMap<u16, Vec<u16>>,
 }
 
 impl SaContext {
@@ -131,30 +139,30 @@ impl SaContext {
         let registry_obj = zap::lookup(os, &sa_dn, "REGISTRY")?;
         let layouts_obj = zap::lookup(os, &sa_dn, "LAYOUTS")?;
 
-        let mut by_name = BTreeMap::new();
-        let mut lengths = BTreeMap::new();
+        let mut by_name = SortedMap::new();
+        let mut lengths = SortedMap::new();
         let reg_dn = os.read_dnode(registry_obj)?;
         for (name, encoded) in zap::entries(os, &reg_dn)? {
             let num = (encoded & 0xffff) as u16;
             let length = ((encoded >> 24) & 0xffff) as u16;
-            by_name.insert(name, num);
-            lengths.insert(num, length);
+            by_name.try_insert(name, num)?;
+            lengths.try_insert(num, length)?;
         }
 
-        let mut layouts = BTreeMap::new();
+        let mut layouts = SortedMap::new();
         let lay_dn = os.read_dnode(layouts_obj)?;
         for (num_str, raw) in zap::raw_entries(os, &lay_dn)? {
             let layout_num: u16 = num_str
                 .parse()
                 .map_err(|_| ZplError::Corrupt("non-numeric SA layout key"))?;
-            let attrs = raw.as_u16s().ok_or(ZplError::Corrupt("SA layout not u16s"))?;
-            layouts.insert(layout_num, attrs);
+            let attrs = raw.as_u16s()?.ok_or(ZplError::Corrupt("SA layout not u16s"))?;
+            layouts.try_insert(layout_num, attrs)?;
         }
         Ok(SaContext { by_name, lengths, layouts })
     }
 
     /// Locate every attribute of an SA bundle: attr number -> byte range.
-    fn decode(&self, bonus: &[u8]) -> Result<BTreeMap<u16, (usize, usize)>> {
+    fn decode(&self, bonus: &[u8]) -> Result<SortedMap<u16, (usize, usize)>> {
         if bonus.len() < 8 {
             return Err(ZplError::Corrupt("SA bonus too short"));
         }
@@ -177,10 +185,10 @@ impl SaContext {
             if at + 2 > hdrsize.max(8) {
                 return Err(ZplError::Corrupt("SA header too small for lengths"));
             }
-            var_lengths.push(u16::from_le_bytes(bonus[at..at + 2].try_into().unwrap()));
+            var_lengths.try_push(u16::from_le_bytes(bonus[at..at + 2].try_into().unwrap()))?;
         }
 
-        let mut offsets = BTreeMap::new();
+        let mut offsets = SortedMap::new();
         let mut at = hdrsize;
         let mut var_i = 0;
         for &attr in layout {
@@ -196,7 +204,7 @@ impl SaContext {
             if at + len > bonus.len() {
                 return Err(ZplError::Corrupt("SA attr overflows bonus"));
             }
-            offsets.insert(attr, (at, len));
+            offsets.try_insert(attr, (at, len))?;
             at += len;
         }
         Ok(offsets)
@@ -226,7 +234,7 @@ impl<'a, V: Vdev> Zpl<'a, V> {
     fn sa_u64(
         &self,
         bonus: &[u8],
-        offsets: &BTreeMap<u16, (usize, usize)>,
+        offsets: &SortedMap<u16, (usize, usize)>,
         name: &str,
     ) -> Option<u64> {
         let num = self.sa.by_name.get(name)?;
@@ -237,7 +245,7 @@ impl<'a, V: Vdev> Zpl<'a, V> {
     fn sa_2u64(
         &self,
         bonus: &[u8],
-        offsets: &BTreeMap<u16, (usize, usize)>,
+        offsets: &SortedMap<u16, (usize, usize)>,
         name: &str,
     ) -> Option<[u64; 2]> {
         let num = self.sa.by_name.get(name)?;
@@ -279,13 +287,13 @@ impl<'a, V: Vdev> Zpl<'a, V> {
         let Some(&num) = self.sa.by_name.get(name) else { return Ok(None) };
         let offsets = self.sa.decode(&dn.bonus)?;
         if let Some(&(at, len)) = offsets.get(&num) {
-            return Ok(Some(dn.bonus[at..at + len].to_vec()));
+            return Ok(Some(dn.bonus[at..at + len].try_to_vec()?));
         }
         if let Some(spill_bp) = &dn.spill {
             let spill = self.os.read_bp(spill_bp).map_err(ZplError::Dmu)?;
             let offsets = self.sa.decode(&spill)?;
             if let Some(&(at, len)) = offsets.get(&num) {
-                return Ok(Some(spill[at..at + len].to_vec()));
+                return Ok(Some(spill[at..at + len].try_to_vec()?));
             }
         }
         Ok(None)
@@ -310,12 +318,16 @@ impl<'a, V: Vdev> Zpl<'a, V> {
         if let Some(blob) = self.sa_bytes(&dn, "ZPL_DXATTR")?
             && let Ok(nv) = zfs_ondisk::nvlist::NvList::parse(&blob)
         {
-            names.extend(nv.pairs.iter().map(|(n, _)| n.clone()));
+            for (n, _) in &nv.pairs {
+                names.try_push(String::try_from_str(n)?)?;
+            }
         }
         if let Some(dir) = self.xattr_dir(&dn) {
-            names.extend(self.readdir(dir)?.into_iter().map(|e| e.name));
+            for e in self.readdir(dir)? {
+                names.try_push(e.name)?;
+            }
         }
-        names.sort();
+        names.sort_unstable();
         names.dedup();
         Ok(names)
     }
@@ -327,7 +339,7 @@ impl<'a, V: Vdev> Zpl<'a, V> {
             && let Ok(nv) = zfs_ondisk::nvlist::NvList::parse(&blob)
             && let Some(zfs_ondisk::nvlist::NvValue::Bytes(v)) = nv.get(name)
         {
-            return Ok(Some(v.clone()));
+            return Ok(Some(v.as_slice().try_to_vec()?));
         }
         if let Some(dir) = self.xattr_dir(&dn)
             && let Ok((xobj, _)) = self.lookup(dir, name)
@@ -353,8 +365,8 @@ impl<'a, V: Vdev> Zpl<'a, V> {
                 obj: v & ((1 << 48) - 1),
                 ftype: FileType::from_dirent(v),
             })
-            .collect();
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
+            .try_collect_vec()?;
+        entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
     }
 
@@ -412,13 +424,13 @@ impl<'a, V: Vdev> Zpl<'a, V> {
         let znode = self.stat(obj)?;
         let dn = self.os.read_dnode(obj)?;
         let size = znode.size as usize;
-        let mut out = Vec::with_capacity(size);
+        let mut out = Vec::try_with_cap(size)?;
         for blkid in 0..=dn.maxblkid {
             if out.len() >= size {
                 break;
             }
             let block = self.os.read_block(&dn, blkid)?;
-            out.extend_from_slice(&block);
+            out.try_extend_from_slice(&block)?;
         }
         if out.len() < size {
             return Err(ZplError::Corrupt("file data shorter than SA size"));

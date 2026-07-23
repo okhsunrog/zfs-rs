@@ -59,30 +59,31 @@ pub enum ZecStatus {
 ///
 /// Verifiers: label = `[disk_offset, 0, 0, 0]`; gang header =
 /// `[vdev, dva_offset, phys_birth, 0]`.
-pub fn verify_zec(buf: &[u8], verifier: ZioCksum) -> ZecStatus {
+pub fn verify_zec(buf: &[u8], verifier: ZioCksum) -> crate::Result<ZecStatus> {
+    use zfs_alloc::TrySlice;
     if buf.len() < ZEC_SIZE {
-        return ZecStatus::Missing;
+        return Ok(ZecStatus::Missing);
     }
     let eck_at = buf.len() - ZEC_SIZE;
     let magic = u64::from_le_bytes(buf[eck_at..eck_at + 8].try_into().unwrap());
     if magic != ZEC_MAGIC {
-        return ZecStatus::Missing;
+        return Ok(ZecStatus::Missing);
     }
     let mut expected: ZioCksum = [0; 4];
     for (i, word) in expected.iter_mut().enumerate() {
         let at = eck_at + 8 + i * 8;
         *word = u64::from_le_bytes(buf[at..at + 8].try_into().unwrap());
     }
-    let mut work = alloc::vec::Vec::from(buf);
+    let mut work = buf.try_to_vec()?;
     for (i, w) in verifier.iter().enumerate() {
         let at = eck_at + 8 + i * 8;
         work[at..at + 8].copy_from_slice(&w.to_le_bytes());
     }
-    if sha256(&work) == expected {
+    Ok(if sha256(&work) == expected {
         ZecStatus::Good
     } else {
         ZecStatus::Bad
-    }
+    })
 }
 
 /// SHA-256 folded into a `ZioCksum` the way `zio_checksum_SHA256` does:

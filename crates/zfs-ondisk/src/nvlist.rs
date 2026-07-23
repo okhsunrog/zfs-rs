@@ -9,6 +9,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use zfs_alloc::{TrySlice, TryString, TryVec};
+
 use crate::{Error, Result};
 
 /// A parsed nvlist: ordered name/value pairs.
@@ -126,9 +128,8 @@ impl<'a> Xdr<'a> {
     fn string(&mut self) -> Result<String> {
         let len = self.u32()? as usize;
         let bytes = self.opaque(len)?;
-        core::str::from_utf8(bytes)
-            .map(String::from)
-            .map_err(|_| Error::Corrupt("non-UTF-8 string"))
+        let s = core::str::from_utf8(bytes).map_err(|_| Error::Corrupt("non-UTF-8 string"))?;
+        Ok(String::try_from_str(s)?)
     }
 }
 
@@ -167,7 +168,7 @@ fn parse_nvlist_body(xdr: &mut Xdr, depth: u32) -> Result<NvList> {
                 return Err(Error::Truncated);
             }
         }
-        pairs.push((name, value));
+        pairs.try_push((name, value))?;
     }
 }
 
@@ -200,26 +201,26 @@ fn parse_value(xdr: &mut Xdr, ty: i32, nelem: u32, depth: u32) -> Result<NvValue
         DT_UINT64 => NvValue::U64(xdr.u64()?),
         DT_STRING => NvValue::String(xdr.string()?),
         // xdr_opaque: nelem bytes padded to a 4-byte boundary.
-        DT_BYTE_ARRAY => NvValue::Bytes(xdr.opaque(nelem as usize)?.to_vec()),
+        DT_BYTE_ARRAY => NvValue::Bytes(xdr.opaque(nelem as usize)?.try_to_vec()?),
         DT_UINT64_ARRAY => {
-            let mut vals = Vec::with_capacity(nelem as usize);
+            let mut vals = Vec::try_with_cap(nelem as usize)?;
             for _ in 0..nelem {
-                vals.push(xdr.u64()?);
+                vals.try_push(xdr.u64()?)?;
             }
             NvValue::U64Array(vals)
         }
         DT_STRING_ARRAY => {
-            let mut vals = Vec::with_capacity(nelem as usize);
+            let mut vals = Vec::try_with_cap(nelem as usize)?;
             for _ in 0..nelem {
-                vals.push(xdr.string()?);
+                vals.try_push(xdr.string()?)?;
             }
             NvValue::StringArray(vals)
         }
         DT_NVLIST => NvValue::List(parse_nvlist_body(xdr, depth + 1)?),
         DT_NVLIST_ARRAY => {
-            let mut vals = Vec::with_capacity(nelem as usize);
+            let mut vals = Vec::try_with_cap(nelem as usize)?;
             for _ in 0..nelem {
-                vals.push(parse_nvlist_body(xdr, depth + 1)?);
+                vals.try_push(parse_nvlist_body(xdr, depth + 1)?)?;
             }
             NvValue::ListArray(vals)
         }

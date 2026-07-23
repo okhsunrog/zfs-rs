@@ -50,7 +50,7 @@ impl core::error::Error for AllocError {}
 
 /// Fallible `Vec` construction and growth.
 pub trait TryVec<T>: Sized {
-    fn try_with_capacity(cap: usize) -> Result<Self, AllocError>;
+    fn try_with_cap(cap: usize) -> Result<Self, AllocError>;
     fn try_push(&mut self, value: T) -> Result<(), AllocError>;
     fn try_extend_from_slice(&mut self, other: &[T]) -> Result<(), AllocError>
     where
@@ -62,7 +62,7 @@ pub trait TryVec<T>: Sized {
 }
 
 impl<T> TryVec<T> for Vec<T> {
-    fn try_with_capacity(cap: usize) -> Result<Self, AllocError> {
+    fn try_with_cap(cap: usize) -> Result<Self, AllocError> {
         let mut v = Vec::new();
         v.try_reserve(cap)?;
         Ok(v)
@@ -109,7 +109,7 @@ impl<T> TrySlice<T> for [T] {
     where
         T: Clone,
     {
-        let mut v = Vec::try_with_capacity(self.len())?;
+        let mut v = Vec::try_with_cap(self.len())?;
         v.try_extend_from_slice(self)?;
         Ok(v)
     }
@@ -147,7 +147,7 @@ impl TryString for String {
 pub trait TryCollect: Iterator + Sized {
     fn try_collect_vec(self) -> Result<Vec<Self::Item>, AllocError> {
         let (lo, _) = self.size_hint();
-        let mut v = Vec::try_with_capacity(lo)?;
+        let mut v = Vec::try_with_cap(lo)?;
         for item in self {
             v.try_push(item)?;
         }
@@ -240,7 +240,7 @@ macro_rules! try_vec {
     ($elem:expr; $n:expr) => {{
         let n = $n;
         let mut v = ::core::result::Result::and_then(
-            <$crate::Vec<_> as $crate::TryVec<_>>::try_with_capacity(n),
+            <$crate::Vec<_> as $crate::TryVec<_>>::try_with_cap(n),
             |mut v| {
                 v.resize(n, $elem);
                 ::core::result::Result::Ok(v)
@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn vec_and_slice() {
-        let mut v: Vec<u32> = Vec::try_with_capacity(4).unwrap();
+        let mut v: Vec<u32> = Vec::try_with_cap(4).unwrap();
         v.try_push(1).unwrap();
         v.try_extend_from_slice(&[2, 3]).unwrap();
         assert_eq!(v, alloc::vec![1, 2, 3]);

@@ -626,6 +626,7 @@ version = "0.1.0"
 name = "zfs-dmu"
 version = "0.1.0"
 dependencies = [
+ "zfs-alloc",
  "zfs-ondisk",
  "zfs-spa",
 ]
@@ -673,6 +674,7 @@ dependencies = [
  "bitflags",
  "sha2",
  "zerocopy",
+ "zfs-alloc",
 ]
 
 [[package]]
@@ -682,6 +684,7 @@ dependencies = [
  "lz4_flex",
  "miniz_oxide",
  "ruzstd",
+ "zfs-alloc",
  "zfs-ondisk",
 ]
 
@@ -689,6 +692,7 @@ dependencies = [
 name = "zfs-zpl"
 version = "0.1.0"
 dependencies = [
+ "zfs-alloc",
  "zfs-dmu",
  "zfs-ondisk",
  "zfs-spa",

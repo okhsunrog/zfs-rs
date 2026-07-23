@@ -28,6 +28,14 @@ pub enum Error {
     Corrupt(&'static str),
     /// Structure was written by an opposite-endian system; not yet supported.
     ByteswappedUnsupported,
+    /// Memory allocation failed while decoding.
+    Alloc,
+}
+
+impl From<zfs_alloc::AllocError> for Error {
+    fn from(_: zfs_alloc::AllocError) -> Self {
+        Error::Alloc
+    }
 }
 
 impl core::fmt::Display for Error {
@@ -40,6 +48,7 @@ impl core::fmt::Display for Error {
             Error::ByteswappedUnsupported => {
                 write!(f, "opposite-endian structure not yet supported")
             }
+            Error::Alloc => write!(f, "out of memory"),
         }
     }
 }

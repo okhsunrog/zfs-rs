@@ -15,9 +15,9 @@ pub mod config;
 #[cfg(feature = "std")]
 pub mod file;
 
-use alloc::vec;
 use alloc::vec::Vec;
 
+use zfs_alloc::{TrySlice, TryVec, try_vec};
 use zfs_ondisk::blkptr::{BlockPtr, Bp, ChecksumType, CompressType, Dva, EmbeddedBp};
 use zfs_ondisk::checksum::{self, ZecStatus};
 
@@ -46,6 +46,14 @@ pub enum SpaError {
     Unsupported(&'static str),
     /// Decompression failed or produced the wrong size.
     Decompress,
+    /// Memory allocation failed.
+    Alloc,
+}
+
+impl From<zfs_alloc::AllocError> for SpaError {
+    fn from(_: zfs_alloc::AllocError) -> Self {
+        SpaError::Alloc
+    }
 }
 
 pub type Result<T> = core::result::Result<T, SpaError>;
@@ -121,7 +129,7 @@ fn raidz_read<V: Vdev>(
     // the prefix.
     if (out.len() as u64) % unit != 0 {
         let padded = (out.len() as u64).next_multiple_of(unit) as usize;
-        let mut tmp = vec![0u8; padded];
+        let mut tmp = try_vec![0u8; padded]?;
         raidz_read(children, nparity, ashift, offset, &mut tmp)?;
         out.copy_from_slice(&tmp[..out.len()]);
         return Ok(());
@@ -137,7 +145,7 @@ fn raidz_read<V: Vdev>(
     let bc = if r == 0 { 0 } else { r + nparity };
     let acols = if q == 0 { bc } else { dcols };
 
-    let mut cols: Vec<RaidzCol> = Vec::with_capacity(acols as usize);
+    let mut cols: Vec<RaidzCol> = Vec::try_with_cap(acols as usize)?;
     for c in 0..acols {
         let mut col = f + c;
         let mut coff = o;
@@ -146,7 +154,7 @@ fn raidz_read<V: Vdev>(
             coff += unit;
         }
         let size = if c < bc { (q + 1) << ashift } else { q << ashift };
-        cols.push(RaidzCol { dev: col as usize, coff, size: size as usize });
+        cols.try_push(RaidzCol { dev: col as usize, coff, size: size as usize })?;
     }
 
     // The eternal RAID-Z1 wart: parity and first data column swap places
@@ -161,15 +169,15 @@ fn raidz_read<V: Vdev>(
 
     let np = nparity as usize;
     // Read every data column; remember which ones failed.
-    let mut data: Vec<Option<Vec<u8>>> = Vec::with_capacity(cols.len() - np);
+    let mut data: Vec<Option<Vec<u8>>> = Vec::try_with_cap(cols.len() - np)?;
     let mut missing = Vec::new();
     for (i, col) in cols[np..].iter().enumerate() {
-        let mut buf = vec![0u8; col.size];
+        let mut buf = try_vec![0u8; col.size]?;
         match children[col.dev].read(VDEV_LABEL_START_SIZE + col.coff, &mut buf) {
-            Ok(()) => data.push(Some(buf)),
+            Ok(()) => data.try_push(Some(buf))?,
             Err(_) => {
-                missing.push(i);
-                data.push(None);
+                missing.try_push(i)?;
+                data.try_push(None)?;
             }
         }
     }
@@ -203,7 +211,7 @@ fn reconstruct_p<V: Vdev>(
     data: &mut [Option<Vec<u8>>],
 ) -> Result<()> {
     let p = &cols[0];
-    let mut recon = vec![0u8; p.size];
+    let mut recon = try_vec![0u8; p.size]?;
     children[p.dev]
         .read(VDEV_LABEL_START_SIZE + p.coff, &mut recon)
         .map_err(|_| SpaError::BadChecksum)?;
@@ -228,11 +236,6 @@ pub struct Spa<V: Vdev> {
 }
 
 impl<V: Vdev> Spa<V> {
-    /// Single-leaf pool (the common file-vdev case and the kmod's view).
-    pub fn new(vdev: V) -> Self {
-        Spa { tops: vec![TopVdev::Leaf(vdev)] }
-    }
-
     pub fn from_tops(tops: Vec<TopVdev<V>>) -> Self {
         Spa { tops }
     }
@@ -277,7 +280,7 @@ impl<V: Vdev> Spa<V> {
         let psize = bp.psize as usize;
         let mut last = SpaError::BadChecksum;
         for cand in 0..top.candidates() {
-            let mut buf = vec![0u8; psize];
+            let mut buf = try_vec![0u8; psize]?;
             if let Err(e) = top.read_at(dva.offset, &mut buf, cand) {
                 last = e;
                 continue;
@@ -308,11 +311,12 @@ impl<V: Vdev> Spa<V> {
         let txg = if bp.phys_birth != 0 { bp.phys_birth } else { bp.birth };
         let verifier = [dva.vdev as u64, dva.offset, txg, 0];
 
-        let mut hdr = vec![0u8; GANG_HEADER_SIZE];
+        let mut hdr = try_vec![0u8; GANG_HEADER_SIZE]?;
         let mut ok = false;
         for cand in 0..top.candidates() {
             if top.read_at(dva.offset, &mut hdr, cand).is_ok()
-                && checksum::verify_zec(&hdr, verifier) == ZecStatus::Good
+                && checksum::verify_zec(&hdr, verifier).map_err(|_| SpaError::Alloc)?
+                    == ZecStatus::Good
             {
                 ok = true;
                 break;
@@ -329,7 +333,7 @@ impl<V: Vdev> Spa<V> {
                 .map_err(|_| SpaError::Unsupported("bad gang child bp"))?;
             match child {
                 Bp::Hole => continue,
-                Bp::Normal(cbp) => out.extend_from_slice(&self.read_physical(&cbp)?),
+                Bp::Normal(cbp) => out.try_extend_from_slice(&self.read_physical(&cbp)?)?,
                 Bp::Embedded(_) => {
                     return Err(SpaError::Unsupported("embedded gang child"));
                 }
@@ -353,8 +357,8 @@ fn decompress(
     lsize: usize,
 ) -> Result<Vec<u8>> {
     match comp {
-        Some(CompressType::Off) => Ok(data.to_vec()),
-        Some(CompressType::Empty) => Ok(vec![0u8; lsize]),
+        Some(CompressType::Off) => Ok(data.try_to_vec()?),
+        Some(CompressType::Empty) => Ok(try_vec![0u8; lsize]?),
         Some(CompressType::Lz4) => {
             // ZFS lz4 blocks: 4-byte big-endian compressed length, then a
             // raw lz4 block stream.
@@ -379,10 +383,10 @@ fn decompress(
             }
             let clen = u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize;
             let body = data.get(8..8 + clen).ok_or(SpaError::Decompress)?;
-            let mut frame = Vec::with_capacity(4 + body.len());
-            frame.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
-            frame.extend_from_slice(body);
-            let mut out = vec![0u8; lsize];
+            let mut frame = Vec::try_with_cap(4 + body.len())?;
+            frame.try_extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD])?;
+            frame.try_extend_from_slice(body)?;
+            let mut out = try_vec![0u8; lsize]?;
             let n = ruzstd::decoding::FrameDecoder::new()
                 .decode_all(&frame, &mut out)
                 .map_err(|_| SpaError::Decompress)?;
@@ -422,7 +426,7 @@ fn lzjb_decompress(src: &[u8], lsize: usize) -> Result<Vec<u8>> {
     const MATCH_MIN: usize = 3;
     const OFFSET_MASK: usize = (1 << (16 - MATCH_BITS)) - 1;
 
-    let mut dst = Vec::with_capacity(lsize);
+    let mut dst = Vec::try_with_cap(lsize)?;
     let mut s = 0usize;
     let mut copymap = 0u8;
     let mut copymask = 1u16 << 7;
@@ -457,7 +461,7 @@ fn lzjb_decompress(src: &[u8], lsize: usize) -> Result<Vec<u8>> {
 /// Port of `zfs_zle_decompress_buf` (ZFS uses level 64).
 fn zle_decompress(src: &[u8], lsize: usize) -> Result<Vec<u8>> {
     const N: usize = 64;
-    let mut dst = Vec::with_capacity(lsize);
+    let mut dst = Vec::try_with_cap(lsize)?;
     let mut s = 0usize;
     while s < src.len() && dst.len() < lsize {
         let len = 1 + src[s] as usize;

@@ -192,6 +192,11 @@ pub unsafe extern "C" fn zfsrs_mount(
     let spa: &'static Spa<KVdev> = unsafe { &*spa_ptr };
 
     let fs = (|| -> Result<ZfsrsFs, c_int> {
+        // `dataset@snapshot` mounts a snapshot read-only.
+        let (ds_name, snap) = match dataset.split_once('@') {
+            Some((d, s)) => (d, Some(s)),
+            None => (dataset, None),
+        };
         let mos = Objset::open(spa, &ub.rootbp).map_err(|_| EIO)?;
         let all = dsl::list_datasets(&mos, &pool_name).map_err(|_| EIO)?;
         let entry = all
@@ -202,12 +207,19 @@ pub unsafe extern "C" fn zfsrs_mount(
                     .strip_prefix(pool_name.as_str())
                     .map(|s| s.trim_start_matches('/'))
                     .unwrap_or(&d.name);
-                rel == dataset
+                d.name == ds_name || rel == ds_name
             })
             .ok_or(ENOENT)?;
         let head = entry.head.as_ref().ok_or(ENOENT)?;
-        let os = Objset::open(spa, &head.bp).map_err(|_| EIO)?;
-        let referenced_bytes = head.referenced_bytes;
+        let (bp, referenced_bytes) = match snap {
+            None => (head.bp.clone(), head.referenced_bytes),
+            Some(name) => {
+                let snaps = dsl::list_snapshots(&mos, head).map_err(|_| EIO)?;
+                let ds = snaps.into_iter().find(|(n, _)| n == name).ok_or(ENOENT)?.1;
+                (ds.bp.clone(), ds.referenced_bytes)
+            }
+        };
+        let os = Objset::open(spa, &bp).map_err(|_| EIO)?;
         let zpl = Zpl::open(os).map_err(|e| -errno_zpl(&e))?;
         Ok(ZfsrsFs {
             spa: spa_ptr,

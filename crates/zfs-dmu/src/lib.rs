@@ -670,6 +670,26 @@ pub mod dsl {
         pub head: Option<DslDataset>,
     }
 
+    /// List the snapshots of a head dataset: its `snapnames_zapobj` maps
+    /// each snapshot name to a MOS object whose bonus is the snapshot's
+    /// own `dsl_dataset_phys_t` (with its own objset bp).
+    pub fn list_snapshots<V: Vdev>(
+        mos: &Objset<'_, V>,
+        head: &DslDataset,
+    ) -> Result<Vec<(String, DslDataset)>> {
+        if head.snapnames_zapobj == 0 {
+            return Ok(Vec::new());
+        }
+        let zap_dn = mos.read_dnode(head.snapnames_zapobj)?;
+        let mut out = Vec::new();
+        for (name, obj) in zap::entries(mos, &zap_dn)? {
+            let dn = mos.read_dnode(obj)?;
+            out.push((name, DslDataset::parse(&dn.bonus)?));
+        }
+        out.sort_by(|a, b| a.1.creation_txg.cmp(&b.1.creation_txg));
+        Ok(out)
+    }
+
     /// Walk the DSL directory tree of the MOS, depth-first, returning all
     /// datasets under their full names. `pool_name` seeds the root name.
     pub fn list_datasets<V: Vdev>(

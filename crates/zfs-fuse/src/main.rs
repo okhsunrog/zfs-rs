@@ -208,15 +208,35 @@ fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("opening MOS: {e:?}"))?;
     let datasets = dsl::list_datasets(&mos, &pool_name)
         .map_err(|e| anyhow::anyhow!("listing datasets: {e:?}"))?;
-    let target = cli.dataset.trim_matches('/');
+    // `--dataset name@snapshot` mounts a snapshot read-only.
+    let arg = cli.dataset.trim_matches('/');
+    let (target, snap) = match arg.split_once('@') {
+        Some((d, s)) => (d, Some(s)),
+        None => (arg, None),
+    };
     let entry = datasets
         .iter()
         .find(|d| {
-            d.name.strip_prefix(&pool_name).map(|s| s.trim_start_matches('/')) == Some(target)
+            d.name == target
+                || d.name.strip_prefix(&pool_name).map(|s| s.trim_start_matches('/'))
+                    == Some(target)
         })
         .with_context(|| format!("dataset '{target}' not found in pool '{pool_name}'"))?;
     let head = entry.head.as_ref().context("target dataset has no head")?;
-    let os = Objset::open(spa, &head.bp).map_err(|e| anyhow::anyhow!("opening objset: {e:?}"))?;
+    let bp = match snap {
+        None => head.bp.clone(),
+        Some(name) => {
+            let snaps = dsl::list_snapshots(&mos, head)
+                .map_err(|e| anyhow::anyhow!("listing snapshots: {e:?}"))?;
+            snaps
+                .into_iter()
+                .find(|(n, _)| n == name)
+                .with_context(|| format!("snapshot '@{name}' not found"))?
+                .1
+                .bp
+        }
+    };
+    let os = Objset::open(spa, &bp).map_err(|e| anyhow::anyhow!("opening objset: {e:?}"))?;
     let zpl = Zpl::open(os).map_err(|e| anyhow::anyhow!("mounting dataset: {e:?}"))?;
 
     if !cli.mountpoint.is_dir() {

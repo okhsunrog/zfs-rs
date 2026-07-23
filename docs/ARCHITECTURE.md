@@ -77,8 +77,13 @@ so the kernel build can use kernel mutexes.
 6. **M6 — kmod** ✅ (2026-07-22): QEMU + Rust kernel, `zfs_rs.ko` read-only mount
    of a real OpenZFS pool (single file vdev; dataset= mount option, dirs,
    stat, file reads md5-verified in-guest).
-7. **Later**: write path (txg engine, allocation), ZIL replay, send/recv,
-   encryption, scrub.
+7. **Post-M6 read features** (2026-07-23): symlinks (SA bonus + spill),
+   fat-ZAP hash lookup, multi-device pools in-kernel (`devices=`),
+   snapshots (`dataset@snap` — read a snapshot's objset as read-only Zpl,
+   in inspect/fuse/kmod). Verified byte-exact incl. historical file
+   versions.
+8. **Later**: write path (txg engine, allocation), ZIL replay, send/recv,
+   encryption, scrub, `.zfs/snapshot` auto-exposure.
 
 ## Reference material
 

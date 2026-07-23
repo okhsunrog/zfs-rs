@@ -64,6 +64,11 @@ enum Command {
         dataset: String,
         link: String,
     },
+    /// List a dataset's snapshots.
+    Snapshots {
+        path: PathBuf,
+        dataset: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -74,7 +79,37 @@ fn main() -> Result<()> {
         Command::Cat { path, dataset, file } => cat(&path, &dataset, &file),
         Command::Blocks { path, dataset, file, dump } => blocks(&path, &dataset, &file, dump),
         Command::Readlink { path, dataset, link } => readlink(&path, &dataset, &link),
+        Command::Snapshots { path, dataset } => snapshots(&path, &dataset),
     }
+}
+
+fn snapshots(path: &PathBuf, dataset: &str) -> Result<()> {
+    let (config, ub, spa) = open_spa(path)?;
+    let pool_name = config.get_str("name").context("pool config has no name")?;
+    let mos = Objset::open(&spa, &ub.rootbp)
+        .map_err(|e| anyhow::anyhow!("opening MOS: {e:?}"))?;
+    let all = dsl::list_datasets(&mos, pool_name)
+        .map_err(|e| anyhow::anyhow!("walking DSL tree: {e:?}"))?;
+    let entry = all
+        .iter()
+        .find(|d| {
+            d.name == dataset
+                || d.name.strip_prefix(pool_name).map(|s| s.trim_start_matches('/'))
+                    == Some(dataset)
+        })
+        .with_context(|| format!("dataset '{dataset}' not found"))?;
+    let head = entry.head.as_ref().context("dataset has no head")?;
+    let snaps =
+        dsl::list_snapshots(&mos, head).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    if snaps.is_empty() {
+        println!("no snapshots");
+        return Ok(());
+    }
+    println!("{:<24} {:>10} {:>12}", "NAME", "TXG", "REFERENCED");
+    for (name, ds) in snaps {
+        println!("{:<24} {:>10} {:>12}", format!("{}@{name}", entry.name), ds.creation_txg, ds.referenced_bytes);
+    }
+    Ok(())
 }
 
 fn readlink(path: &PathBuf, dataset: &str, link: &str) -> Result<()> {
@@ -139,7 +174,8 @@ fn blocks(path: &PathBuf, dataset: &str, file: &str, dump: Option<u64>) -> Resul
     })
 }
 
-/// Open a dataset by name and hand a mounted `Zpl` view to `f`.
+/// Open a dataset by name and hand a mounted `Zpl` view to `f`. The dataset
+/// may name a snapshot as `dataset@snapshot` to read that point-in-time.
 fn with_zpl(
     path: &PathBuf,
     dataset: &str,
@@ -151,20 +187,39 @@ fn with_zpl(
         .map_err(|e| anyhow::anyhow!("opening MOS: {e:?}"))?;
     let all = dsl::list_datasets(&mos, pool_name)
         .map_err(|e| anyhow::anyhow!("walking DSL tree: {e:?}"))?;
+
+    let (ds_name, snap) = match dataset.split_once('@') {
+        Some((d, s)) => (d, Some(s)),
+        None => (dataset, None),
+    };
     let entry = all
         .iter()
         .find(|d| {
-            d.name == dataset
+            d.name == ds_name
                 || d.name.strip_prefix(pool_name).map(|s| s.trim_start_matches('/'))
-                    == Some(dataset)
+                    == Some(ds_name)
         })
-        .with_context(|| format!("dataset '{dataset}' not found"))?;
+        .with_context(|| format!("dataset '{ds_name}' not found"))?;
     let head = entry
         .head
         .as_ref()
         .with_context(|| format!("'{}' has no head dataset", entry.name))?;
-    let os = Objset::open(&spa, &head.bp)
-        .map_err(|e| anyhow::anyhow!("opening dataset objset: {e:?}"))?;
+
+    // A snapshot is a DSL dataset with its own objset bp.
+    let bp = match snap {
+        None => head.bp.clone(),
+        Some(name) => {
+            let snaps = dsl::list_snapshots(&mos, head)
+                .map_err(|e| anyhow::anyhow!("listing snapshots: {e:?}"))?;
+            snaps
+                .into_iter()
+                .find(|(n, _)| n == name)
+                .with_context(|| format!("snapshot '@{name}' not found"))?
+                .1
+                .bp
+        }
+    };
+    let os = Objset::open(&spa, &bp).map_err(|e| anyhow::anyhow!("opening objset: {e:?}"))?;
     let zpl = Zpl::open(os).map_err(|e| anyhow::anyhow!("mounting dataset: {e:?}"))?;
     f(&zpl)
 }

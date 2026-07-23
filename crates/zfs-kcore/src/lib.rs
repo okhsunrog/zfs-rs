@@ -13,8 +13,9 @@ extern crate alloc;
 mod kalloc;
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::string::String;
+
+use zfs_alloc::{SortedMap, TryCollect, TryString, TryVec, try_box, try_vec};
 use core::ffi::{CStr, c_char, c_int, c_void};
 
 use zfs_dmu::{Objset, dsl};
@@ -27,6 +28,7 @@ const ENOENT: c_int = 2;
 const ENOTDIR: c_int = 20;
 const EINVAL: c_int = 22;
 const ENXIO: c_int = 6;
+const ENOMEM: c_int = 12;
 
 type ReadFn = unsafe extern "C" fn(dev: *mut c_void, off: u64, buf: *mut u8, len: usize) -> c_int;
 type EmitFn = unsafe extern "C" fn(ctx: *mut c_void, name: *const u8, len: c_int, obj: u64, dtype: u8) -> c_int;
@@ -126,9 +128,9 @@ pub unsafe extern "C" fn zfsrs_mount(
 
     // Read each device's labels: map leaf guid -> KVdev, and track the
     // best uberblock + its config across all devices.
-    let mut by_guid: BTreeMap<u64, KVdev> = BTreeMap::new();
+    let mut by_guid: SortedMap<u64, KVdev> = SortedMap::new();
     let mut best: Option<(zfs_ondisk::nvlist::NvList, zfs_ondisk::uberblock::Uberblock)> = None;
-    let mut buf = alloc::vec![0u8; label::LABEL_SIZE as usize];
+    let Ok(mut buf) = try_vec![0u8; label::LABEL_SIZE as usize] else { return err(ENOMEM) };
     for dev in devs {
         let vdev = KVdev { handle: dev.handle, read: read_fn };
         let mut this_guid = None;
@@ -146,48 +148,66 @@ pub unsafe extern "C" fn zfsrs_mount(
                 best = Some((parsed.config.clone(), slot.uberblock.clone()));
             }
         }
-        if let Some(g) = this_guid {
-            by_guid.insert(g, vdev);
+        if let Some(g) = this_guid
+            && by_guid.try_insert(g, vdev).is_err()
+        {
+            return err(ENOMEM);
         }
     }
     let Some((pool_config, ub)) = best else { return err(EIO) };
-    let Some(pool_name) = pool_config.get_str("name").map(String::from) else {
-        return err(EIO);
-    };
+    let Some(pool_name) = pool_config.get_str("name") else { return err(EIO) };
+    let Ok(pool_name) = String::try_from_str(pool_name) else { return err(ENOMEM) };
 
     // Assemble the vdev tree, resolving each leaf to its opened device.
     let Some(tree) = pool_config.get_list("vdev_tree") else { return err(EIO) };
     let Ok(specs) = zfs_spa::config::parse_vdev_tree(tree) else { return err(EIO) };
     let open_leaf = |l: &LeafSpec| by_guid.get(&l.guid).copied();
-    let mut tops = alloc::vec::Vec::with_capacity(specs.len());
-    for entry in &specs {
-        let top = match &entry.spec {
-            TopSpec::Leaf(l) => match open_leaf(l) {
-                Some(v) => TopVdev::Leaf(v),
-                None => return err(ENXIO),
-            },
-            TopSpec::Mirror { children } => {
-                let avail: alloc::vec::Vec<_> = children.iter().filter_map(open_leaf).collect();
-                if avail.is_empty() {
-                    return err(ENXIO);
+    let assemble = || -> core::result::Result<_, c_int> {
+        let mut tops = alloc::vec::Vec::try_with_cap(specs.len()).map_err(|_| ENOMEM)?;
+        for entry in &specs {
+            let top = match &entry.spec {
+                TopSpec::Leaf(l) => TopVdev::Leaf(open_leaf(l).ok_or(ENXIO)?),
+                TopSpec::Mirror { children } => {
+                    let avail = children
+                        .iter()
+                        .filter_map(open_leaf)
+                        .try_collect_vec()
+                        .map_err(|_| ENOMEM)?;
+                    if avail.is_empty() {
+                        return Err(ENXIO);
+                    }
+                    TopVdev::Mirror(avail)
                 }
-                TopVdev::Mirror(avail)
-            }
-            TopSpec::Raidz { children, nparity, ashift } => {
-                // Missing children become null-handle placeholders so a
-                // degraded read can reconstruct them from parity; raidz_read
-                // fails cleanly if too many are absent.
-                let kids: alloc::vec::Vec<_> = children
-                    .iter()
-                    .map(|c| open_leaf(c).unwrap_or(KVdev { handle: core::ptr::null_mut(), read: read_fn }))
-                    .collect();
-                TopVdev::Raidz { children: kids, nparity: *nparity, ashift: *ashift }
-            }
-        };
-        tops.push(top);
-    }
+                TopSpec::Raidz { children, nparity, ashift } => {
+                    // Missing children become null-handle placeholders so a
+                    // degraded read can reconstruct them from parity;
+                    // raidz_read fails cleanly if too many are absent.
+                    let kids = children
+                        .iter()
+                        .map(|c| {
+                            open_leaf(c).unwrap_or(KVdev {
+                                handle: core::ptr::null_mut(),
+                                read: read_fn,
+                            })
+                        })
+                        .try_collect_vec()
+                        .map_err(|_| ENOMEM)?;
+                    TopVdev::Raidz { children: kids, nparity: *nparity, ashift: *ashift }
+                }
+            };
+            tops.try_push(top).map_err(|_| ENOMEM)?;
+        }
+        Ok(tops)
+    };
+    let tops = match assemble() {
+        Ok(t) => t,
+        Err(e) => return err(e),
+    };
 
-    let spa = Box::leak(Box::new(Spa::from_tops(tops)));
+    let spa = match try_box(Spa::from_tops(tops)) {
+        Ok(b) => alloc::boxed::Box::leak(b),
+        Err(_) => return err(ENOMEM),
+    };
     let spa_ptr = spa as *mut Spa<KVdev>;
     let spa: &'static Spa<KVdev> = unsafe { &*spa_ptr };
 
@@ -230,7 +250,13 @@ pub unsafe extern "C" fn zfsrs_mount(
     })();
 
     match fs {
-        Ok(fs) => Box::into_raw(Box::new(fs)),
+        Ok(fs) => match try_box(fs) {
+            Ok(b) => Box::into_raw(b),
+            Err(_) => {
+                drop(unsafe { Box::from_raw(spa_ptr) });
+                err(ENOMEM)
+            }
+        },
         Err(e) => {
             drop(unsafe { Box::from_raw(spa_ptr) });
             err(e)
@@ -441,8 +467,9 @@ pub unsafe extern "C" fn zfsrs_listxattr(
         Ok(names) => {
             let mut out = alloc::vec::Vec::new();
             for n in names {
-                out.extend_from_slice(n.as_bytes());
-                out.push(0);
+                if out.try_extend_from_slice(n.as_bytes()).is_err() || out.try_push(0).is_err() {
+                    return -ENOMEM as i64;
+                }
             }
             if len == 0 {
                 return out.len() as i64;

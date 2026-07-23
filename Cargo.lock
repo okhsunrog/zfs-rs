@@ -661,6 +661,7 @@ dependencies = [
 name = "zfs-kcore"
 version = "0.1.0"
 dependencies = [
+ "zfs-alloc",
  "zfs-dmu",
  "zfs-ondisk",
  "zfs-spa",

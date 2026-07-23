@@ -13,27 +13,37 @@ extern crate alloc;
 mod kalloc;
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use core::ffi::{CStr, c_char, c_int, c_void};
 
 use zfs_dmu::{Objset, dsl};
 use zfs_ondisk::label;
-use zfs_spa::{Spa, SpaError, Vdev};
+use zfs_spa::{Spa, SpaError, TopVdev, Vdev};
 use zfs_zpl::{Zpl, ZplError};
 
 const EIO: c_int = 5;
 const ENOENT: c_int = 2;
 const ENOTDIR: c_int = 20;
 const EINVAL: c_int = 22;
-const EOPNOTSUPP: c_int = 95;
+const ENXIO: c_int = 6;
 
 type ReadFn = unsafe extern "C" fn(dev: *mut c_void, off: u64, buf: *mut u8, len: usize) -> c_int;
 type EmitFn = unsafe extern "C" fn(ctx: *mut c_void, name: *const u8, len: c_int, obj: u64, dtype: u8) -> c_int;
 
-/// The C shim's block device, used as our `Vdev` backend. The shim
-/// guarantees `read` is thread-safe and may sleep.
+/// One candidate block device the shim has opened. `handle` is opaque to
+/// us (a `struct file *`); `read` is the shim's uniform reader.
+#[repr(C)]
+pub struct ZfsrsDev {
+    handle: *mut c_void,
+    size: u64,
+}
+
+/// A leaf vdev backed by one shim device. Copyable (just a handle + fn
+/// pointer); the shim owns device lifetimes and closes them on unmount.
+#[derive(Clone, Copy)]
 struct KVdev {
-    dev: *mut c_void,
+    handle: *mut c_void,
     read: ReadFn,
 }
 
@@ -42,7 +52,12 @@ unsafe impl Sync for KVdev {}
 
 impl Vdev for KVdev {
     fn read(&self, offset: u64, buf: &mut [u8]) -> Result<(), SpaError> {
-        let ret = unsafe { (self.read)(self.dev, offset, buf.as_mut_ptr(), buf.len()) };
+        // A null handle is a missing/absent device (e.g. a raidz child not
+        // supplied); report I/O failure so raidz can reconstruct it.
+        if self.handle.is_null() {
+            return Err(SpaError::Io { offset, len: buf.len() });
+        }
+        let ret = unsafe { (self.read)(self.handle, offset, buf.as_mut_ptr(), buf.len()) };
         if ret != 0 {
             return Err(SpaError::Io { offset, len: buf.len() });
         }
@@ -78,20 +93,25 @@ fn errno_zpl(e: &ZplError) -> c_int {
     }
 }
 
-/// Mount `dataset` (path relative to the pool: "" or "data/sub") from the
-/// device. Returns null and sets `*errp` on failure.
+/// Mount `dataset` (path relative to the pool: "" or "data/sub") from a set
+/// of candidate devices. The pool's members are matched to `devs` by the
+/// leaf guids in the config, exactly like a userspace `zpool import` scan,
+/// so the device order and the config's original paths don't matter.
+/// Returns null and sets `*errp` on failure.
 ///
 /// # Safety
-/// `read_fn` must be valid for `dev` for the lifetime of the mount;
-/// `dataset` must be a NUL-terminated string.
+/// `devs` points to `ndevs` valid entries; `read_fn` is valid for each
+/// `handle` for the mount lifetime; `dataset` is NUL-terminated.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zfsrs_mount(
-    dev: *mut c_void,
+    devs: *const ZfsrsDev,
+    ndevs: usize,
     read_fn: ReadFn,
-    size: u64,
     dataset: *const c_char,
     errp: *mut c_int,
 ) -> *mut ZfsrsFs {
+    use zfs_spa::config::{LeafSpec, TopSpec};
+
     let err = |e: c_int| -> *mut ZfsrsFs {
         unsafe { *errp = -e };
         core::ptr::null_mut()
@@ -99,23 +119,35 @@ pub unsafe extern "C" fn zfsrs_mount(
     let Ok(dataset) = unsafe { CStr::from_ptr(dataset) }.to_str() else {
         return err(EINVAL);
     };
+    if devs.is_null() || ndevs == 0 {
+        return err(EINVAL);
+    }
+    let devs = unsafe { core::slice::from_raw_parts(devs, ndevs) };
 
-    let vdev = KVdev { dev, read: read_fn };
-
-    // Find the best uberblock + config across all four labels.
+    // Read each device's labels: map leaf guid -> KVdev, and track the
+    // best uberblock + its config across all devices.
+    let mut by_guid: BTreeMap<u64, KVdev> = BTreeMap::new();
     let mut best: Option<(zfs_ondisk::nvlist::NvList, zfs_ondisk::uberblock::Uberblock)> = None;
     let mut buf = alloc::vec![0u8; label::LABEL_SIZE as usize];
-    for (index, offset) in label::label_offsets(size).into_iter().enumerate() {
-        if vdev.read(offset, &mut buf).is_err() {
-            continue;
+    for dev in devs {
+        let vdev = KVdev { handle: dev.handle, read: read_fn };
+        let mut this_guid = None;
+        for (index, offset) in label::label_offsets(dev.size).into_iter().enumerate() {
+            if vdev.read(offset, &mut buf).is_err() {
+                continue;
+            }
+            let Ok(parsed) = label::parse_label(&buf, index, offset) else {
+                continue;
+            };
+            this_guid = this_guid.or_else(|| parsed.config.get_u64("guid"));
+            if let Some(slot) = parsed.best_uberblock()
+                && best.as_ref().is_none_or(|(_, b)| b.txg < slot.uberblock.txg)
+            {
+                best = Some((parsed.config.clone(), slot.uberblock.clone()));
+            }
         }
-        let Ok(parsed) = label::parse_label(&buf, index, offset) else {
-            continue;
-        };
-        if let Some(slot) = parsed.best_uberblock()
-            && best.as_ref().is_none_or(|(_, b)| b.txg < slot.uberblock.txg)
-        {
-            best = Some((parsed.config.clone(), slot.uberblock.clone()));
+        if let Some(g) = this_guid {
+            by_guid.insert(g, vdev);
         }
     }
     let Some((pool_config, ub)) = best else { return err(EIO) };
@@ -123,25 +155,39 @@ pub unsafe extern "C" fn zfsrs_mount(
         return err(EIO);
     };
 
-    // The kernel mount has exactly one block device, so only pools whose
-    // data is fully readable from one device are supported: a single leaf
-    // top-level vdev, or a single mirror (any one child suffices).
-    use zfs_spa::config::{TopEntry, TopSpec};
-    let single_dev_ok = pool_config.get_u64("vdev_children").unwrap_or(1) == 1
-        && matches!(
-            pool_config
-                .get_list("vdev_tree")
-                .ok_or(())
-                .and_then(|t| zfs_spa::config::parse_vdev_tree(t).map_err(|_| ()))
-                .as_deref(),
-            Ok([TopEntry { spec: TopSpec::Leaf(_), .. }])
-                | Ok([TopEntry { spec: TopSpec::Mirror { .. }, .. }])
-        );
-    if !single_dev_ok {
-        return err(EOPNOTSUPP);
+    // Assemble the vdev tree, resolving each leaf to its opened device.
+    let Some(tree) = pool_config.get_list("vdev_tree") else { return err(EIO) };
+    let Ok(specs) = zfs_spa::config::parse_vdev_tree(tree) else { return err(EIO) };
+    let open_leaf = |l: &LeafSpec| by_guid.get(&l.guid).copied();
+    let mut tops = alloc::vec::Vec::with_capacity(specs.len());
+    for entry in &specs {
+        let top = match &entry.spec {
+            TopSpec::Leaf(l) => match open_leaf(l) {
+                Some(v) => TopVdev::Leaf(v),
+                None => return err(ENXIO),
+            },
+            TopSpec::Mirror { children } => {
+                let avail: alloc::vec::Vec<_> = children.iter().filter_map(open_leaf).collect();
+                if avail.is_empty() {
+                    return err(ENXIO);
+                }
+                TopVdev::Mirror(avail)
+            }
+            TopSpec::Raidz { children, nparity, ashift } => {
+                // Missing children become null-handle placeholders so a
+                // degraded read can reconstruct them from parity; raidz_read
+                // fails cleanly if too many are absent.
+                let kids: alloc::vec::Vec<_> = children
+                    .iter()
+                    .map(|c| open_leaf(c).unwrap_or(KVdev { handle: core::ptr::null_mut(), read: read_fn }))
+                    .collect();
+                TopVdev::Raidz { children: kids, nparity: *nparity, ashift: *ashift }
+            }
+        };
+        tops.push(top);
     }
 
-    let spa = Box::leak(Box::new(Spa::new(vdev)));
+    let spa = Box::leak(Box::new(Spa::from_tops(tops)));
     let spa_ptr = spa as *mut Spa<KVdev>;
     let spa: &'static Spa<KVdev> = unsafe { &*spa_ptr };
 

@@ -35,10 +35,14 @@ struct zfsrs_attr {
 	u64 mtime_nsec;
 };
 int zfsrs_core_version(void);
-struct zfsrs_fs *zfsrs_mount(void *dev,
-			     int (*read_fn)(void *dev, u64 off, u8 *buf,
+struct zfsrs_dev {
+	void *handle;	/* struct file * (bdev_file) */
+	u64 size;
+};
+struct zfsrs_fs *zfsrs_mount(const struct zfsrs_dev *devs, size_t ndevs,
+			     int (*read_fn)(void *handle, u64 off, u8 *buf,
 					    unsigned long len),
-			     u64 size, const char *dataset, int *errp);
+			     const char *dataset, int *errp);
 void zfsrs_umount(struct zfsrs_fs *fs);
 u64 zfsrs_root_obj(const struct zfsrs_fs *fs);
 int zfsrs_stat(const struct zfsrs_fs *fs, u64 obj, struct zfsrs_attr *out);
@@ -88,18 +92,31 @@ void __noreturn zfsrs_panic(const unsigned char *msg, size_t len)
 
 /* ---------------- device backend ---------------- */
 
+/*
+ * Per-superblock state: the Rust core handle plus any extra member devices
+ * we opened (beyond the primary from get_tree_bdev, which kill_block_super
+ * frees). s_fs_info points here.
+ */
+struct zfs_rs_sb {
+	struct zfsrs_fs *core;
+	struct file **extra;	/* opened bdev_files, freed on put_super */
+	unsigned int n_extra;
+};
+
 static struct zfsrs_fs *sb_fs(const struct super_block *sb)
 {
-	return sb->s_fs_info;
+	struct zfs_rs_sb *z = sb->s_fs_info;
+
+	return z ? z->core : NULL;
 }
 
-static int zfs_rs_dev_read(void *dev, u64 off, u8 *buf, unsigned long len)
+/* Read via a device handle, which is a bdev_file (struct file *). */
+static int zfs_rs_dev_read(void *handle, u64 off, u8 *buf, unsigned long len)
 {
-	struct super_block *sb = dev;
 	loff_t pos = off;
 	ssize_t ret;
 
-	ret = kernel_read(sb->s_bdev_file, buf, len, &pos);
+	ret = kernel_read((struct file *)handle, buf, len, &pos);
 	return ret == len ? 0 : -EIO;
 }
 
@@ -303,10 +320,19 @@ static const struct file_operations zfs_rs_file_fops = {
 
 static void zfs_rs_put_super(struct super_block *sb)
 {
-	if (sb->s_fs_info) {
-		zfsrs_umount(sb->s_fs_info);
-		sb->s_fs_info = NULL;
-	}
+	struct zfs_rs_sb *z = sb->s_fs_info;
+	unsigned int i;
+
+	if (!z)
+		return;
+	if (z->core)
+		zfsrs_umount(z->core);
+	for (i = 0; i < z->n_extra; i++)
+		if (z->extra[i])
+			bdev_fput(z->extra[i]);
+	kfree(z->extra);
+	kfree(z);
+	sb->s_fs_info = NULL;
 }
 
 static int zfs_rs_statfs(struct dentry *dentry, struct kstatfs *buf)
@@ -330,13 +356,90 @@ static const struct super_operations zfs_rs_super_ops = {
 
 struct zfs_rs_fc_private {
 	char *dataset;
+	char *devices;	/* colon-separated extra member device paths
+			 * (colon, not comma: mount splits options on commas) */
 };
+
+/* Open the extra member devices listed in `devices`, appending them (plus
+ * the primary from get_tree_bdev) to a zfsrs_dev array for the core. */
+static int zfs_rs_open_devs(struct super_block *sb, const char *devices,
+			    struct zfsrs_dev **devs_out, size_t *ndevs_out,
+			    struct file ***extra_out, unsigned int *n_extra_out)
+{
+	unsigned int n_extra = 0, i = 0;
+	struct zfsrs_dev *devs;
+	struct file **extra = NULL;
+	char *list = NULL, *p, *tok;
+	const char *c;
+
+	/* Count commas to size the arrays. */
+	if (devices && *devices) {
+		n_extra = 1;
+		for (c = devices; *c; c++)
+			if (*c == ':')
+				n_extra++;
+		list = kstrdup(devices, GFP_KERNEL);
+		if (!list)
+			return -ENOMEM;
+		extra = kcalloc(n_extra, sizeof(*extra), GFP_KERNEL);
+		if (!extra) {
+			kfree(list);
+			return -ENOMEM;
+		}
+	}
+
+	devs = kcalloc(n_extra + 1, sizeof(*devs), GFP_KERNEL);
+	if (!devs) {
+		kfree(extra);
+		kfree(list);
+		return -ENOMEM;
+	}
+
+	/* Primary device from get_tree_bdev. */
+	devs[0].handle = sb->s_bdev_file;
+	devs[0].size = bdev_nr_bytes(sb->s_bdev);
+
+	p = list;
+	while (list && (tok = strsep(&p, ":")) != NULL) {
+		struct file *f;
+
+		if (!*tok)
+			continue;
+		f = bdev_file_open_by_path(tok, BLK_OPEN_READ, NULL, NULL);
+		if (IS_ERR(f)) {
+			int err = PTR_ERR(f);
+
+			pr_err("zfs_rs: cannot open member '%s': %d\n", tok, err);
+			while (i--)
+				bdev_fput(extra[i]);
+			kfree(extra);
+			kfree(devs);
+			kfree(list);
+			return err;
+		}
+		extra[i] = f;
+		devs[1 + i].handle = f;
+		devs[1 + i].size = bdev_nr_bytes(file_bdev(f));
+		i++;
+	}
+	kfree(list);
+
+	*devs_out = devs;
+	*ndevs_out = 1 + i;
+	*extra_out = extra;
+	*n_extra_out = i;
+	return 0;
+}
 
 static int zfs_rs_fill_super(struct super_block *sb, struct fs_context *fc)
 {
 	struct zfs_rs_fc_private *priv = fc->fs_private;
 	const char *dataset = priv && priv->dataset ? priv->dataset : "";
-	struct zfsrs_fs *fs;
+	struct zfsrs_dev *devs = NULL;
+	struct file **extra = NULL;
+	unsigned int n_extra = 0;
+	size_t ndevs = 0;
+	struct zfs_rs_sb *z;
 	struct inode *root;
 	int err = 0;
 
@@ -348,18 +451,31 @@ static int zfs_rs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_time_gran = 1;
 	sb->s_flags |= SB_RDONLY;
 
-	fs = zfsrs_mount(sb, zfs_rs_dev_read, bdev_nr_bytes(sb->s_bdev),
-			 dataset, &err);
-	if (!fs) {
+	z = kzalloc(sizeof(*z), GFP_KERNEL);
+	if (!z)
+		return -ENOMEM;
+
+	err = zfs_rs_open_devs(sb, priv ? priv->devices : NULL, &devs, &ndevs,
+			       &extra, &n_extra);
+	if (err) {
+		kfree(z);
+		return err;
+	}
+	z->extra = extra;
+	z->n_extra = n_extra;
+	sb->s_fs_info = z; /* so put_super frees extras even on later error */
+
+	z->core = zfsrs_mount(devs, ndevs, zfs_rs_dev_read, dataset, &err);
+	kfree(devs);
+	if (!z->core) {
 		pr_err("zfs_rs: mount of dataset '%s' failed: %d\n", dataset,
 		       err);
 		return err;
 	}
-	sb->s_fs_info = fs;
-	pr_info("zfs_rs: mounted %pg dataset '%s' (root obj %llu)\n",
-		sb->s_bdev, dataset, zfsrs_root_obj(fs));
+	pr_info("zfs_rs: mounted %pg dataset '%s' (%zu devices, root obj %llu)\n",
+		sb->s_bdev, dataset, ndevs, zfsrs_root_obj(z->core));
 
-	root = zfs_rs_iget(sb, zfsrs_root_obj(fs));
+	root = zfs_rs_iget(sb, zfsrs_root_obj(z->core));
 	if (IS_ERR(root))
 		return PTR_ERR(root);
 	sb->s_root = d_make_root(root);
@@ -370,10 +486,11 @@ static int zfs_rs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 /* ---------------- mount context ---------------- */
 
-enum { Opt_dataset };
+enum { Opt_dataset, Opt_devices };
 
 static const struct fs_parameter_spec zfs_rs_param_specs[] = {
 	fsparam_string("dataset", Opt_dataset),
+	fsparam_string("devices", Opt_devices),
 	{}
 };
 
@@ -388,10 +505,17 @@ static int zfs_rs_parse_param(struct fs_context *fc,
 	if (opt < 0)
 		return opt;
 
-	if (opt == Opt_dataset) {
+	switch (opt) {
+	case Opt_dataset:
 		kfree(priv->dataset);
 		priv->dataset = param->string;
 		param->string = NULL;
+		break;
+	case Opt_devices:
+		kfree(priv->devices);
+		priv->devices = param->string;
+		param->string = NULL;
+		break;
 	}
 	return 0;
 }
@@ -407,6 +531,7 @@ static void zfs_rs_free_fc(struct fs_context *fc)
 
 	if (priv) {
 		kfree(priv->dataset);
+		kfree(priv->devices);
 		kfree(priv);
 	}
 }

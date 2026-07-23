@@ -84,6 +84,20 @@ clean umount/rmmod; `fill_super` logged the Rust probe return. Proven:
 Wiring the real `zfsrs_*` surface to the core crates is the next phase
 (M6 proper).
 
+### Multi-device pools
+
+`zfsrs_mount` takes an array of candidate devices (`struct zfsrs_dev`) and
+matches pool members to them by the leaf guids in the config — the
+in-kernel equivalent of a `zpool import` scan, so device order and the
+config's original paths don't matter. The primary device comes from
+`get_tree_bdev`; extra members are named by a colon-separated `devices=`
+mount option (colon, since mount splits options on commas) and opened with
+`bdev_file_open_by_path(BLK_OPEN_READ)`, closed in `put_super`. Missing
+raidz children become null-handle placeholders so a degraded pool still
+reconstructs from parity. Example:
+
+    mount -t zfs_rs -o ro,devices=/dev/vdc:/dev/vdd /dev/vdb /mnt
+
 ## Testing policy
 
 From the M6 wiring onward, all in-kernel testing runs in QEMU

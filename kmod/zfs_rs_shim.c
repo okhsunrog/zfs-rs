@@ -51,6 +51,7 @@ s64 zfsrs_read(const struct zfsrs_fs *fs, u64 obj, u64 off, u8 *buf,
 	       unsigned long len);
 s64 zfsrs_readlink(const struct zfsrs_fs *fs, u64 obj, u8 *buf,
 		   unsigned long len);
+void zfsrs_statfs(const struct zfsrs_fs *fs, u64 *total, u64 *used);
 
 /* Called from Rust module init/exit. */
 int zfs_rs_shim_register(void);
@@ -308,8 +309,21 @@ static void zfs_rs_put_super(struct super_block *sb)
 	}
 }
 
+static int zfs_rs_statfs(struct dentry *dentry, struct kstatfs *buf)
+{
+	u64 total = 0, used = 0;
+
+	zfsrs_statfs(sb_fs(dentry->d_sb), &total, &used);
+	buf->f_type = ZFS_RS_SUPER_MAGIC;
+	buf->f_bsize = PAGE_SIZE;
+	buf->f_blocks = total / PAGE_SIZE;
+	buf->f_bfree = buf->f_bavail = (total - min(used, total)) / PAGE_SIZE;
+	buf->f_namelen = 255;
+	return 0;
+}
+
 static const struct super_operations zfs_rs_super_ops = {
-	.statfs		= simple_statfs,
+	.statfs		= zfs_rs_statfs,
 	.drop_inode	= inode_just_drop,
 	.put_super	= zfs_rs_put_super,
 };

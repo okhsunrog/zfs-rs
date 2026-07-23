@@ -55,6 +55,19 @@ pub struct ZfsrsFs {
     /// Leaked so `zpl` can borrow it for 'static; reboxed in `umount`.
     spa: *mut Spa<KVdev>,
     zpl: Zpl<'static, KVdev>,
+    /// Total pool bytes (sum of top-level vdev asizes) and the mounted
+    /// dataset's referenced bytes, for statfs.
+    total_bytes: u64,
+    referenced_bytes: u64,
+}
+
+/// Sum of the top-level vdev asizes in a pool config.
+fn pool_asize(config: &zfs_ondisk::nvlist::NvList) -> u64 {
+    let Some(tree) = config.get_list("vdev_tree") else { return 0 };
+    match tree.get_list_array("children") {
+        Some(children) => children.iter().filter_map(|c| c.get_u64("asize")).sum(),
+        None => tree.get_u64("asize").unwrap_or(0),
+    }
 }
 
 fn errno_zpl(e: &ZplError) -> c_int {
@@ -148,8 +161,14 @@ pub unsafe extern "C" fn zfsrs_mount(
             .ok_or(ENOENT)?;
         let head = entry.head.as_ref().ok_or(ENOENT)?;
         let os = Objset::open(spa, &head.bp).map_err(|_| EIO)?;
+        let referenced_bytes = head.referenced_bytes;
         let zpl = Zpl::open(os).map_err(|e| -errno_zpl(&e))?;
-        Ok(ZfsrsFs { spa: spa_ptr, zpl })
+        Ok(ZfsrsFs {
+            spa: spa_ptr,
+            zpl,
+            total_bytes: pool_asize(&pool_config),
+            referenced_bytes,
+        })
     })();
 
     match fs {
@@ -174,6 +193,22 @@ pub unsafe extern "C" fn zfsrs_umount(fs: *mut ZfsrsFs) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zfsrs_root_obj(fs: *const ZfsrsFs) -> u64 {
     unsafe { &*fs }.zpl.root_obj
+}
+
+/// Approximate space accounting for statfs: pool size and how much the
+/// mounted dataset references. Free space treats other datasets' usage as
+/// free (we don't read space maps), so it is an upper bound.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zfsrs_statfs(
+    fs: *const ZfsrsFs,
+    total: *mut u64,
+    used: *mut u64,
+) {
+    let fs = unsafe { &*fs };
+    unsafe {
+        *total = fs.total_bytes;
+        *used = fs.referenced_bytes.min(fs.total_bytes);
+    }
 }
 
 /// Mirrors `struct zfsrs_attr` in the shim.
